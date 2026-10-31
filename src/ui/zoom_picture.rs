@@ -265,6 +265,15 @@ impl ZoomPicture {
         self.imp().picture.set_paintable(paintable);
     }
 
+    /// Replace the same camera's image while keeping its crop. Zoom and pan
+    /// use picture-relative coordinates, so they also survive resolution changes.
+    pub fn set_paintable_preserving_zoom(&self, paintable: Option<&impl IsA<gdk::Paintable>>) {
+        self.imp().drag.set(None);
+        self.imp().picture.set_paintable(paintable);
+        self.update_cursor();
+        self.queue_draw();
+    }
+
     pub fn set_keep_aspect_ratio(&self, keep: bool) {
         self.end_pan();
         self.imp().picture.set_keep_aspect_ratio(keep);
@@ -367,7 +376,8 @@ mod tests {
     #[ignore = "requires a GTK display"]
     fn widget_renders_and_resets() {
         gtk4::init().unwrap();
-        let picture = ZoomPicture::new();
+        let live = super::super::video_view::VideoView::new();
+        let picture = live.widget().clone();
         // A coloured gradient makes both the anchored point and the crop
         // observable in the rendered pixels, without a camera connection.
         let pixels: Vec<u8> = (0..100)
@@ -398,6 +408,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // Tiling window managers may override the window's requested size.
+        // Keep this rendering test's viewport independent of that allocation.
+        picture.allocate(400, 300, -1, None);
         assert_eq!((picture.width(), picture.height()), (400, 300));
         let renderer = gtk4::gsk::CairoRenderer::new();
         renderer.realize(None::<&gdk::Surface>).unwrap();
@@ -449,6 +462,28 @@ mod tests {
         picture.end_pan();
         assert!(!picture.update_pan(80.0, 40.0));
         assert_eq!(render(), panned, "release keeps the final crop");
+
+        let crop = picture.imp().zoom.get();
+        let high_pixels: Vec<u8> = (0..200)
+            .flat_map(|y| (0..400).flat_map(move |x| [(x / 2) as u8, (y / 2) as u8, 0, 255]))
+            .collect();
+        let high = gdk::MemoryTexture::new(400, 200, gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(high_pixels), 1600);
+        let staged = super::super::video_view::VideoView::new();
+        staged.widget().set_paintable(Some(&high));
+        assert!(picture.begin_pan(100.0, 100.0));
+        live.take_picture_from(&staged);
+        picture.allocate(400, 300, -1, None);
+        assert_eq!(picture.paintable().unwrap().intrinsic_width(), 400);
+        assert_eq!(picture.imp().zoom.get(), crop, "Main keeps the current crop");
+        assert!(!picture.update_pan(80.0, 40.0), "handoff cancels the old drag geometry");
+        assert!(staged.widget().paintable().is_none());
+        assert_ne!(render(), original);
+        staged.widget().set_paintable(Some(&texture));
+        live.take_picture_from(&staged);
+        picture.allocate(400, 300, -1, None);
+        assert_eq!(picture.imp().zoom.get(), crop, "Sub keeps the current crop");
+        assert_eq!(render(), panned, "the same region is visible after the round trip");
 
         picture.begin_pan(100.0, 100.0);
         picture.reset_zoom();

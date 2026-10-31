@@ -631,7 +631,7 @@ impl VideoView {
     pub fn take_picture_from(&self, staged: &Self) {
         let replacement = staged.sink.borrow_mut().take();
         let old = self.sink.replace(replacement);
-        self.picture.set_paintable(staged.picture.paintable().as_ref());
+        self.picture.set_paintable_preserving_zoom(staged.picture.paintable().as_ref());
         staged.picture.set_paintable(None::<&gtk4::gdk::Paintable>);
         if let Some(old) = old { old.stop_recording(); tear_down(old); }
     }
