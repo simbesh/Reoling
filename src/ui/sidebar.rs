@@ -357,7 +357,7 @@ impl Sidebar {
         frame.set_margin_top(4);
         frame.set_margin_bottom(4);
         row.set_child(Some(&frame));
-        if !device.multi_channel { super::multi_view::drag_source(&frame, &device.key, device.channel); }
+        if !device.multi_channel { super::multi_view::drag_source(&frame, &device.key, device.channel, &name); }
         self.list.append(&row);
 
         let key = device.key.clone();
@@ -568,7 +568,7 @@ impl Sidebar {
                     (s.handlers.on_channel)(&k, id);
                 }
             });
-            super::multi_view::drag_source(&button, key, channel.channel_id);
+            super::multi_view::drag_source(&button, key, channel.channel_id, &text);
             card.channel_list.append(&button);
             buttons.push((channel.channel_id, button));
         }

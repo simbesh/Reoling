@@ -184,6 +184,13 @@ pub struct DeviceLink {
 /// `DeviceEvent::Playback`. Times are device-local, as the device lists
 /// them.
 impl DeviceLink {
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_test() -> Self {
+        let (_, events) = async_channel::unbounded();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        Self { events, commands, playback_gen: Arc::new(AtomicU64::new(0)) }
+    }
+
     fn next_playback_gen(&self) -> u64 {
         self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1
     }

@@ -99,6 +99,8 @@ pub struct MainWindow {
     header: HeaderBar,
     video: Rc<VideoView>,
     multi_view: Rc<super::multi_view::MultiView>,
+    live_content: gtk4::Stack,
+    live_target: RefCell<Option<super::multi_view::Camera>>,
     message: Label,
     sidebar: Rc<Sidebar>,
     sidebar_toggle: ToggleButton,
@@ -119,6 +121,8 @@ pub struct MainWindow {
     updating_talk: Cell<bool>,
     /// A talk was asked for and the camera has not answered yet.
     talk_pending: Cell<bool>,
+    talk_target: RefCell<Option<super::multi_view::Camera>>,
+    shutting_down: Cell<bool>,
     talk_retried: Cell<bool>,
     microphone: RefCell<Option<Microphone>>,
     updating_spotlight: Cell<bool>,
@@ -156,6 +160,7 @@ pub struct MainWindow {
     snap_purpose: RefCell<Option<SnapPurpose>>,
     /// The devices that have logged in on their current link.
     connected: RefCell<HashSet<String>>,
+    connecting: RefCell<HashSet<String>>,
     next_link_id: Cell<u64>,
     /// The device being watched, and the one to watch as soon as it is
     /// connected.
@@ -313,7 +318,7 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
         stop.set_tooltip_text(Some("Stop"));
         stop.set_sensitive(false);
         let stream = DropDown::from_strings(&["Main stream", "Sub stream"]);
-        stream.set_selected(1);
+        stream.set_selected(0);
         stream.set_tooltip_text(Some("Stream"));
         stream.set_sensitive(false);
         let controls = GtkBox::new(Orientation::Horizontal, 8);
@@ -542,13 +547,11 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             if let Some(m) = w.upgrade() {
                 m.audio.set_volume(value);
                 m.replay_video.set_volume(value);
+                m.multi_view.set_volume(value);
                 m.settings.borrow_mut().volume = value;
                 m.settings.borrow().save();
             }
         });
-        let split = Button::from_icon_name("view-grid-symbolic");
-        split.set_tooltip_text(Some("Split view"));
-        split.set_sensitive(false);
         let fullscreen_button = Button::from_icon_name("view-fullscreen-symbolic");
         fullscreen_button.set_tooltip_text(Some("Fullscreen"));
         let navigation = GtkBox::new(Orientation::Horizontal, 8);
@@ -564,7 +567,6 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
         spacer.set_hexpand(true);
         navigation.append(&spacer);
         navigation.append(&volume);
-        navigation.append(&split);
         navigation.append(&fullscreen_button);
 
         let bars = GtkBox::new(Orientation::Vertical, 0);
@@ -623,23 +625,28 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
                 sidebar.set_alarms(key, super::detections::Source::Tile(id), alarms);
             }
         }));
-        pages.add_titled(&multi_view.root, Some("multi"), "Multi View");
+        multi_view.set_volume(settings.volume);
+        navigation.insert_child_after(&multi_view.layout_controls, Some(&scrollview));
+        let live_content = gtk4::Stack::new();
+        live_content.set_vexpand(true);
+        live_content.set_hexpand(true);
+        overlay.set_child(None::<&gtk4::Widget>);
+        live_content.add_named(video.widget(), Some("single"));
+        live_content.add_named(&multi_view.root, Some("grid"));
+        overlay.set_child(Some(&live_content));
+        let w = weak.clone();
+        multi_view.connect_changed(move || {
+            if let Some(m) = w.upgrade() { m.sync_live_layout(); }
+        });
         let w = weak.clone();
         pages.connect_visible_child_name_notify(move |pages| {
             if let Some(m) = w.upgrade() {
-                let on_multi = pages.visible_child_name().as_deref() == Some("multi");
-                let was_multi = m.multi_view.active.get();
-                if on_multi { m.suspend_live(); }
-                m.multi_view.set_active(on_multi);
                 let on_playback = pages.visible_child_name().as_deref() == Some("playback");
                 if on_playback && !m.playback.is_shown() {
                     m.enter_playback();
                 } else if !on_playback && m.playback.is_shown() {
                     m.leave_playback();
-                } else if was_multi && !on_multi && !on_playback {
-                    let key = m.resume_live.borrow_mut().take();
-                    if let Some(key) = key { m.play(&key); }
-                }
+                } else if !on_playback { m.sync_live_layout(); }
             }
         });
 
@@ -724,7 +731,10 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
                 if let Some(key) = m.playing_key() {
                     // Not from inside the dropdown's own handler: its popup
                     // is still closing.
-                    glib::idle_add_local_once(move || m.play(&key));
+                    glib::idle_add_local_once(move || {
+                        if m.multi_view.active.get() { m.multi_view.set_selected_profile(m.profile.get()); }
+                        else { m.play(&key); }
+                    });
                 }
             }
         });
@@ -793,6 +803,8 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             header,
             video: Rc::clone(&video),
             multi_view,
+            live_content,
+            live_target: RefCell::new(None),
             message,
             sidebar,
             sidebar_toggle,
@@ -811,6 +823,8 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             talk,
             updating_talk: Cell::new(false),
             talk_pending: Cell::new(false),
+            talk_target: RefCell::new(None),
+            shutting_down: Cell::new(false),
             talk_retried: Cell::new(false),
             microphone: RefCell::new(None),
             updating_spotlight: Cell::new(false),
@@ -826,8 +840,7 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             previous,
             next,
             streaming: Cell::new(false),
-            // Start on the lightest stream; heavier ones are opt-in.
-            profile: Cell::new(StreamProfile::Sub),
+            profile: Cell::new(StreamProfile::Main),
             stream_options: RefCell::new(vec![StreamProfile::Main, StreamProfile::Sub]),
             refreshing_streams: Cell::new(false),
             devices: RefCell::new(Vec::new()),
@@ -839,6 +852,7 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             preset_queue_generation: Cell::new(0),
             snap_purpose: RefCell::new(None),
             connected: RefCell::new(HashSet::new()),
+            connecting: RefCell::new(HashSet::new()),
             next_link_id: Cell::new(1),
             playing: RefCell::new(None),
             autoplay: RefCell::new(None),
@@ -873,9 +887,7 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
 
     let (devices, last) = device_store::load();
     *main.last_played.borrow_mut() = last.clone();
-    if main.settings.borrow().auto_live_view {
-        *main.autoplay.borrow_mut() = last;
-    }
+
     main.video.widget().set_keep_aspect_ratio(!main.settings.borrow().stretch);
     main.replay_video.widget().set_keep_aspect_ratio(!main.settings.borrow().stretch);
     for device in devices {
@@ -887,6 +899,13 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
     } else {
         main.show_message("Select a device");
     }
+    main.multi_view.set_stretch(main.settings.borrow().stretch);
+    if main.multi_view.is_single() && main.multi_view.selected_camera().is_none() {
+        if let Some(device) = last.as_ref().and_then(|key| main.device(key)) {
+            main.multi_view.remember_single(super::multi_view::Camera { key: device.key, channel: device.channel });
+        }
+    }
+    main.sync_live_layout();
     let keys: Vec<String> = main.devices.borrow().iter().map(|d| d.key.clone()).collect();
     for key in keys {
         main.connect(&key, false);
@@ -962,6 +981,48 @@ impl MainWindow {
 
     fn playing_key(&self) -> Option<String> {
         self.playing.borrow().clone()
+    }
+
+    fn watched_video(&self) -> Rc<VideoView> {
+        if self.multi_view.active.get() {
+            self.multi_view.selected_video().unwrap_or_else(|| self.video.clone())
+        } else { self.video.clone() }
+    }
+
+    fn sync_live_layout(self: &Rc<Self>) {
+        if self.shutting_down.get() || self.playback.is_shown() { return; }
+        self.live_content.set_visible_child_name("grid");
+        if !self.multi_view.active.get() {
+            self.suspend_live();
+            self.autoplay.borrow_mut().take();
+            self.stopped.borrow_mut().take();
+            self.multi_view.set_active(true);
+        }
+        let camera = self.multi_view.selected_camera();
+        let changed = *self.live_target.borrow() != camera;
+        if changed {
+            self.end_talk();
+            self.set_spotlight_button(false);
+            self.remote.set_presets(&[]);
+            *self.live_target.borrow_mut() = camera.clone();
+        }
+        *self.playing.borrow_mut() = camera.as_ref().map(|c| c.key.clone());
+        if let Some(camera) = camera {
+            if let Some(d) = self.devices.borrow_mut().iter_mut().find(|d| d.key == camera.key) { d.channel = camera.channel; }
+            self.sidebar.select(&camera.key);
+            self.sidebar.mark_channel(&camera.key, camera.channel);
+            if changed {
+                *self.last_played.borrow_mut() = Some(camera.key);
+                self.persist();
+                if self.camera_settings.is_visible() { self.open_camera_settings(false); }
+            }
+        }
+        self.streaming.set(self.multi_view.selected_running());
+        self.message.set_visible(false);
+        if let Some(profile) = self.multi_view.selected_profile() { self.profile.set(profile); }
+        self.refresh_streams();
+        self.set_record_button(self.watched_video().current_sink().is_some_and(|sink| sink.is_recording()));
+        self.update_controls();
     }
 
     fn set_fullscreen(self: &Rc<Self>, on: bool) {
@@ -1107,12 +1168,15 @@ impl MainWindow {
     }
 
     /// Sends a control command to the channel being watched.
+    fn watched_camera(&self) -> Option<super::multi_view::Camera> {
+        if self.multi_view.active.get() { return self.multi_view.selected_camera(); }
+        self.playing_key().and_then(|key| self.device(&key))
+            .map(|d| super::multi_view::Camera { key: d.key, channel: d.channel })
+    }
+
     fn control(&self, send: impl FnOnce(&crate::ui::bridge::DeviceLink, u8)) {
-        let Some(key) = self.playing_key() else { return };
-        let Some(device) = self.device(&key) else { return };
-        if let Some(l) = self.links.borrow().get(&key) {
-            send(&l.link, device.channel);
-        }
+        let Some(camera) = self.watched_camera() else { return };
+        if let Some(l) = self.links.borrow().get(&camera.key) { send(&l.link, camera.channel); }
     }
 
     /// The camera window for the watched channel; `raise` brings it over
@@ -1360,6 +1424,7 @@ impl MainWindow {
     /// starts sending the microphone.
     fn toggle_talk(self: &Rc<Self>, on: bool) {
         if on {
+            *self.talk_target.borrow_mut() = self.watched_camera();
             self.talk_pending.set(true);
             self.talk_retried.set(false);
             self.control(|link, channel| link.talk_start(channel));
@@ -1371,10 +1436,14 @@ impl MainWindow {
     /// Ends any talk: the microphone stops, the camera is told, the button
     /// pops out.
     fn end_talk(&self) {
-        let was = self.talk_pending.replace(false) || self.microphone.borrow_mut().take().is_some();
+        let pending = self.talk_pending.replace(false);
+        let was = self.microphone.borrow_mut().take().is_some() || pending;
+        let target = self.talk_target.borrow_mut().take();
         self.set_talk_button(false);
         if was {
-            self.control(|link, channel| link.talk_stop(channel));
+            if let Some(camera) = target {
+                if let Some(l) = self.links.borrow().get(&camera.key) { l.link.talk_stop(camera.channel); }
+            }
         }
         self.update_controls();
     }
@@ -1423,7 +1492,7 @@ impl MainWindow {
     }
 
     fn take_snapshot(self: &Rc<Self>) {
-        let Some(texture) = self.video.snapshot() else {
+        let Some(texture) = self.watched_video().snapshot() else {
             self.notify("Nothing to save yet");
             return;
         };
@@ -1439,7 +1508,7 @@ impl MainWindow {
     }
 
     fn toggle_recording(self: &Rc<Self>, on: bool) {
-        let Some(sink) = self.video.current_sink() else {
+        let Some(sink) = self.watched_video().current_sink() else {
             self.set_record_button(false);
             return;
         };
@@ -1487,6 +1556,7 @@ impl MainWindow {
             .and_then(|k| self.device(&k))
             .and_then(|d| d.channels.into_iter().find(|c| c.channel_id == d.channel))
             .map(|c| c.streams)
+            .filter(|streams| !streams.is_empty())
             .unwrap_or_else(|| vec![StreamProfile::Main, StreamProfile::Sub]);
         let before = self.profile.get();
         let chosen = if offered.contains(&before) {
@@ -1528,8 +1598,8 @@ impl MainWindow {
             .and_then(|k| self.device(k))
             .map(|d| d.multi_channel)
             .unwrap_or(false);
-        let stopped = self.stopped.borrow().is_some();
-        let (icon, tip) = if playing.is_none() && stopped {
+        let stopped = if self.multi_view.active.get() { self.multi_view.selected_stopped() } else { self.stopped.borrow().is_some() };
+        let (icon, tip) = if stopped {
             ("media-playback-start-symbolic", "Play")
         } else {
             ("media-playback-stop-symbolic", "Stop")
@@ -1586,6 +1656,7 @@ impl MainWindow {
             // The volume slider lives in the main window; keep its value.
             new.volume = this.settings.borrow().volume;
             this.video.widget().set_keep_aspect_ratio(!new.stretch);
+            this.multi_view.set_stretch(new.stretch);
             this.replay_video.widget().set_keep_aspect_ratio(!new.stretch);
             let decoding_changed = {
                 let old = this.settings.borrow();
@@ -1597,7 +1668,8 @@ impl MainWindow {
             new.save();
             *this.settings.borrow_mut() = new;
             // A running stream keeps its decoder; restart it to use the new one.
-            if decoding_changed {
+            if decoding_changed && this.multi_view.active.get() { this.multi_view.restart(); }
+            else if decoding_changed {
                 if let Some(key) = this.playing_key() {
                     this.play(&key);
                 }
@@ -1657,6 +1729,7 @@ impl MainWindow {
             return;
         }
         let Some(device) = self.device(key) else { return };
+        if !self.connecting.borrow_mut().insert(key.to_string()) { return; }
         self.sidebar.set_status(key, &Status::Connecting);
         let this = Rc::clone(self);
         let key = key.to_string();
@@ -1666,6 +1739,7 @@ impl MainWindow {
                 Some(p) => Some(p),
                 None => secrets::lookup(key.clone()).await,
             };
+            this.connecting.borrow_mut().remove(&key);
             let Some(password) = password else {
                 this.sidebar.set_status(&key, &Status::LoginNeeded("No saved password".into()));
                 if interactive {
@@ -1697,6 +1771,9 @@ impl MainWindow {
                     break; // replaced or removed
                 }
                 this.on_event(&key, event);
+            }
+            if this.links.borrow().get(&key).map(|l| l.id) == Some(id) {
+                this.on_event(&key, DeviceEvent::Lost("Connection ended".into()));
             }
         });
     }
@@ -1809,7 +1886,9 @@ impl MainWindow {
                 let ok = code == 200;
                 match msg_id {
                     201 => {
-                        self.talk_answered(code);
+                        if self.talk_target.borrow().as_ref().is_some_and(|camera| camera.key == key) {
+                            self.talk_answered(code);
+                        }
                     }
                     18 | 295 => {
                         if !ok {
@@ -1928,7 +2007,7 @@ impl MainWindow {
                 self.camera_settings.failed(&format!("Not sent: {reason}"));
             }
             DeviceEvent::Playing => {
-                if self.playing_key().as_deref() == Some(key) {
+                if !self.multi_view.active.get() && self.playing_key().as_deref() == Some(key) {
                     self.message.set_visible(false);
                     self.streaming.set(true);
                     self.update_controls();
@@ -1937,7 +2016,7 @@ impl MainWindow {
                 }
             }
             DeviceEvent::PlayFailed(reason) => {
-                if self.playing_key().as_deref() == Some(key) {
+                if !self.multi_view.active.get() && self.playing_key().as_deref() == Some(key) {
                     self.streaming.set(false);
                     self.show_message(&reason);
                     self.update_controls();
@@ -2001,6 +2080,7 @@ impl MainWindow {
             },
         }
         self.multi_view.refresh();
+        if self.multi_view.active.get() { self.sync_live_layout(); }
     }
 
     /// Whether the Playback page can ask device `key` for recordings: logged
@@ -2040,6 +2120,7 @@ impl MainWindow {
 
     fn enter_playback(self: &Rc<Self>) {
         self.suspend_live();
+        self.multi_view.set_active(false);
         let key = [
             self.resume_live.borrow().clone(),
             self.autoplay.borrow().clone(),
@@ -2063,20 +2144,9 @@ impl MainWindow {
     }
 
     fn leave_playback(self: &Rc<Self>) {
-        // First: clears the page's `shown`, which `play` checks.
         self.playback.leave();
-        let Some(key) = self.resume_live.borrow_mut().take() else { return };
-        if self.connected.borrow().contains(&key) {
-            self.play(&key);
-        } else if self.links.borrow().contains_key(&key) {
-            // Still logging in: live starts once it has.
-            self.show_message("Starting…");
-            *self.autoplay.borrow_mut() = Some(key);
-        } else {
-            // Gone while the page was shown; a click on it connects again,
-            // as after any lost connection.
-            self.show_message("Select a device");
-        }
+        self.stopped.borrow_mut().take();
+        self.sync_live_layout();
     }
 
     fn lost_playing(&self, key: &str, reason: &str) {
@@ -2151,7 +2221,12 @@ impl MainWindow {
     /// A click on a device's card: watch it (connecting first if need be).
     /// While the Playback page is shown, play back its recordings instead.
     fn activate(self: &Rc<Self>, key: &str) {
-        if self.multi_view.active.get() { self.sidebar.select(key); return; }
+        if self.multi_view.active.get() {
+            if let Some(device) = self.device(key) {
+                self.multi_view.assign_selected(super::multi_view::Camera { key: key.into(), channel: device.channel });
+            }
+            return;
+        }
         let Some(device) = self.device(key) else { return };
         if self.playback.is_shown() {
             self.sidebar.select(key);
@@ -2174,8 +2249,7 @@ impl MainWindow {
     /// A click on one of a device's channels.
     fn pick_channel(self: &Rc<Self>, key: &str, channel: u8) {
         if self.multi_view.active.get() {
-            self.sidebar.select(key);
-            self.sidebar.mark_channel(key, channel);
+            self.multi_view.assign_selected(super::multi_view::Camera { key: key.into(), channel });
             return;
         }
         if let Some(d) = self.devices.borrow_mut().iter_mut().find(|d| d.key == key) {
@@ -2189,7 +2263,7 @@ impl MainWindow {
     /// While the Playback page is shown, only notes the device for when the
     /// page is left.
     fn play(self: &Rc<Self>, key: &str) {
-        if self.multi_view.active.get() { *self.resume_live.borrow_mut() = Some(key.to_string()); return; }
+        if self.multi_view.active.get() { self.multi_view.refresh(); return; }
         if self.playback.is_shown() {
             *self.resume_live.borrow_mut() = Some(key.to_string());
             if self.playback.device_key().as_deref() == Some(key) {
@@ -2210,6 +2284,9 @@ impl MainWindow {
         self.end_talk();
         *self.stopped.borrow_mut() = None;
         *self.playing.borrow_mut() = Some(key.to_string());
+        let camera = super::multi_view::Camera { key: key.into(), channel: device.channel };
+        self.multi_view.remember_single(camera.clone());
+        *self.live_target.borrow_mut() = Some(camera);
         *self.last_played.borrow_mut() = Some(key.to_string());
         self.streaming.set(false);
         self.refresh_streams();
@@ -2261,6 +2338,11 @@ impl MainWindow {
 
     /// The button beside the picture: Stop while streaming, Play after.
     fn stop_or_play(self: &Rc<Self>) {
+        if self.multi_view.active.get() {
+            self.end_talk();
+            self.multi_view.toggle_selected();
+            return;
+        }
         if self.playing_key().is_some() {
             self.stop();
             return;
@@ -2318,6 +2400,8 @@ impl MainWindow {
     /// Tells every device we are leaving; the threads need a moment to get
     /// the packets out before the process exits.
     fn shutdown_all(&self) {
+        self.shutting_down.set(true);
+        self.end_talk();
         self.multi_view.stop_all();
         let links = self.links.borrow();
         for l in links.values() {
@@ -2332,6 +2416,113 @@ impl MainWindow {
 #[cfg(test)]
 mod tests {
     use super::{keyring_step, KeyringStep, Remember};
+
+    #[test]
+    #[ignore = "requires GTK and temporary XDG_CONFIG_HOME/XDG_DATA_HOME"]
+    fn unified_live_layouts_route_controls_and_restore_camera_order() {
+        use super::*;
+        use super::super::multi_view::{Camera, MultiView};
+        let config = std::env::var_os("XDG_CONFIG_HOME").unwrap();
+        assert!(std::path::Path::new(&config).starts_with(std::env::temp_dir()));
+        gtk4::init().unwrap();
+        gstreamer::init().unwrap();
+        let app = Application::new(None::<&str>, gtk4::gio::ApplicationFlags::NON_UNIQUE);
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        let main = build(&app, UidTransport::Udp);
+        let pages = main.live.parent().unwrap().downcast::<gtk4::Stack>().unwrap();
+        assert_eq!(pages.pages().n_items(), 2);
+        assert!(pages.child_by_name("multi").is_none());
+        let layouts = main.multi_view.layout_controls.first_child().unwrap();
+        let choose = |index| {
+            let mut child = layouts.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if widget.widget_name() == format!("layout-{index}") {
+                    widget.downcast::<ToggleButton>().unwrap().emit_clicked();
+                    main.sync_live_layout();
+                    return;
+                }
+            }
+            panic!("missing layout");
+        };
+        assert!(main.multi_view.is_single());
+        choose(0);
+        assert_eq!(main.live_content.visible_child_name().as_deref(), Some("grid"));
+        let first = Camera { key: "abc1".into(), channel: 3 };
+        let second = Camera { key: "abc2".into(), channel: 7 };
+        main.multi_view.assign_selected(first.clone());
+        let grid = main.multi_view.root.first_child().unwrap().downcast::<gtk4::Grid>().unwrap();
+        let select = |column| {
+            let title = grid.child_at(column, 0).unwrap().first_child().unwrap().first_child().unwrap();
+            let controllers = title.observe_controllers();
+            let click = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
+                .find_map(|c| c.downcast::<gtk4::GestureClick>().ok()).unwrap();
+            click.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
+            main.sync_live_layout();
+        };
+        select(1);
+        main.multi_view.assign_selected(second.clone());
+        for camera in [&first, &second] {
+            let mut device = Device::new(ConnectTarget::Uid("test-only".into()));
+            device.key = camera.key.clone();
+            main.devices.borrow_mut().push(device);
+            main.links.borrow_mut().insert(camera.key.clone(), Link { id: 0, link: DeviceLink::disconnected_for_test() });
+            main.connected.borrow_mut().insert(camera.key.clone());
+        }
+        main.sync_live_layout();
+        let channel = Cell::new(None);
+        main.control(|link, selected| {
+            assert!(std::ptr::eq(link, &main.links.borrow()[&second.key].link));
+            channel.set(Some(selected));
+        });
+        assert_eq!(channel.get(), Some(7));
+        assert!(Rc::ptr_eq(&main.watched_video(), &main.multi_view.selected_video().unwrap()));
+        select(0);
+        main.control(|link, selected| {
+            assert!(std::ptr::eq(link, &main.links.borrow()[&first.key].link));
+            channel.set(Some(selected));
+        });
+        assert_eq!(channel.get(), Some(3));
+        let selected_video = main.watched_video();
+        choose(4);
+        assert!(main.multi_view.active.get());
+        assert_eq!(main.live_content.visible_child_name().as_deref(), Some("grid"));
+        assert_eq!(main.watched_camera(), Some(first.clone()));
+        assert!(Rc::ptr_eq(&main.watched_video(), &selected_video));
+        main.pick_channel(&second.key, second.channel);
+        main.sync_live_layout();
+        assert_eq!(main.watched_camera(), Some(second.clone()), "single-camera selection stays selected");
+        main.multi_view.assign_selected(first.clone());
+        main.sync_live_layout();
+        assert_eq!(main.watched_camera(), Some(first.clone()), "loading a single-camera preset changes the stream");
+        // Reload the saved grid without contacting cameras.
+        main.devices.borrow_mut().clear();
+        main.connected.borrow_mut().clear();
+        choose(0);
+        let restored = MultiView::new(Box::new(|| (vec![], Default::default())), UidTransport::Udp,
+            Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+        assert!(!restored.is_single());
+        assert_eq!(restored.selected_camera(), Some(first));
+        let restored_grid = restored.root.first_child().unwrap().downcast::<gtk4::Grid>().unwrap();
+        let title = restored_grid.child_at(1, 0).unwrap().first_child().unwrap().first_child().unwrap();
+        let controllers = title.observe_controllers();
+        let click = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
+            .find_map(|c| c.downcast::<gtk4::GestureClick>().ok()).unwrap();
+        click.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
+        assert_eq!(restored.selected_camera(), Some(second));
+        let mut device = Device::new(ConnectTarget::Uid("test-only".into()));
+        device.key = "abc1".into();
+        main.devices.borrow_mut().push(device);
+        main.links.borrow_mut().remove("abc1");
+        choose(4);
+        assert!(main.multi_view.active.get(), "1×1 uses its own tile connection");
+        assert_eq!(main.watched_camera().unwrap().key, "abc1");
+        let video = main.watched_video();
+        main.sync_live_layout();
+        assert!(Rc::ptr_eq(&video, &main.watched_video()));
+        main.window.close();
+        app.quit();
+    }
 
     #[test]
     fn the_saved_password_goes_only_when_the_device_calls_it_wrong() {

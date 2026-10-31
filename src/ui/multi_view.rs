@@ -15,12 +15,21 @@ use std::{
 };
 
 // Layout indices are persisted; append new layouts to preserve saved presets.
-const NAMES: [&str; 4] = [
+const NAMES: [&str; 5] = [
     "2×2 equal tiles",
     "Large + five",
     "Large + seven",
     "3×3 equal tiles",
+    "1×1 single camera",
 ];
+
+fn default_profile(layout: usize, index: usize) -> reoling::StreamProfile {
+    if matches!(layout, 1 | 2 | 4) && index == 0 {
+        reoling::StreamProfile::Main
+    } else {
+        reoling::StreamProfile::Sub
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Camera {
     pub key: String,
@@ -44,6 +53,7 @@ impl Camera {
 // The large tile spans the upper-left square. Small tiles occupy the right
 // column followed by the bottom row, in row-major order.
 fn cells(layout: usize) -> Vec<(i32, i32, i32, i32)> {
+    if layout == 4 { return vec![(0, 0, 1, 1)]; }
     if layout == 0 || layout == 3 {
         let n = if layout == 0 { 2 } else { 3 };
         return (0..n)
@@ -111,7 +121,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            selected: 0,
+            selected: 4,
             slots: (0..NAMES.len())
                 .map(|i| vec![None; cells(i).len()])
                 .collect(),
@@ -152,7 +162,7 @@ impl Config {
         let mut c = Self::default();
         c.selected = file
             .integer("app", "layout")
-            .unwrap_or(0)
+            .unwrap_or(4)
             .clamp(0, NAMES.len() as i32 - 1) as usize;
         for i in 0..NAMES.len() {
             let group = format!("layout-{i}");
@@ -208,7 +218,27 @@ impl Config {
     }
 }
 
-pub fn drag_source(widget: &impl IsA<gtk4::Widget>, key: &str, channel: u8) {
+/// Give the drag a readable preview while keeping its routing payload private.
+fn drag_label(source: &gtk4::DragSource, label: &gtk4::Label) {
+    let label = label.downgrade();
+    source.connect_drag_begin(move |_, drag| {
+        let Some(label) = label.upgrade() else { return };
+        let preview = gtk4::Label::new(Some(&label.text()));
+        preview.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        preview.set_max_width_chars(48);
+        preview.set_margin_start(12);
+        preview.set_margin_end(12);
+        preview.set_margin_top(8);
+        preview.set_margin_bottom(8);
+        let frame = gtk4::Frame::new(None);
+        frame.add_css_class("background");
+        frame.add_css_class("osd");
+        frame.set_child(Some(&preview));
+        gtk4::DragIcon::for_drag(drag).set_child(Some(&frame));
+    });
+}
+
+pub fn drag_source(widget: &impl IsA<gtk4::Widget>, key: &str, channel: u8, label: &gtk4::Label) {
     let source = gtk4::DragSource::new();
     source.set_actions(gdk::DragAction::COPY);
     let value = Camera {
@@ -217,10 +247,25 @@ pub fn drag_source(widget: &impl IsA<gtk4::Widget>, key: &str, channel: u8) {
     }
     .encode();
     source.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&value.to_value())));
+    drag_label(&source, label);
     widget.add_controller(source);
 }
 type StreamStatus = Rc<dyn Fn(u64, &str, Option<Status>)>;
 type StreamAlarms = Rc<dyn Fn(u64, &str, &[reoling::AlarmUpdate])>;
+
+struct PendingStream {
+    generation: u64,
+    profile: reoling::StreamProfile,
+    video: VideoView,
+    link: Option<DeviceLink>,
+    audio: Option<Arc<AudioOutput>>,
+}
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        self.video.reset();
+        if let Some(audio) = self.audio.take() { audio.set_volume(0.0); audio.reset(); }
+    }
+}
 
 struct Tile {
     id: u64,
@@ -230,24 +275,112 @@ struct Tile {
     root: GtkBox,
     video: Rc<VideoView>,
     title: gtk4::Label,
+    controls: GtkBox,
+    quality: gtk4::ToggleButton,
+    clear: gtk4::Button,
+    profile: Cell<reoling::StreamProfile>,
     status: gtk4::Label,
     assigned: RefCell<Option<Camera>>,
     link: RefCell<Option<DeviceLink>>,
     generation: Cell<u64>,
+    playing_generation: Cell<Option<u64>>,
+    playing_profile: Cell<reoling::StreamProfile>,
+    pending: RefCell<Option<PendingStream>>,
     attempted: Cell<bool>,
+    stopped: Cell<bool>,
+    selected: Cell<bool>,
+    audio_volume: Cell<f64>,
+    audio: RefCell<Option<Arc<AudioOutput>>>,
 }
 impl Tile {
+    fn set_audio_volume(&self, volume: f64) {
+        let previous = self.audio_volume.replace(volume);
+        if let Some(audio) = self.audio.borrow().as_ref() {
+            audio.set_volume(volume);
+            if volume == 0.0 && previous > 0.0 { audio.reset(); }
+        }
+    }
+    fn stop_audio(&self) {
+        if let Some(audio) = self.audio.borrow_mut().take() {
+            audio.set_volume(0.0);
+            audio.reset();
+        }
+    }
+    fn set_profile(&self, profile: reoling::StreamProfile) {
+        self.profile.set(profile);
+        self.quality.set_active(profile == reoling::StreamProfile::Main);
+        self.quality.set_label(if profile == reoling::StreamProfile::Main { "Main" } else { "Sub" });
+    }
+    fn hover(&self, hovered: bool) {
+        self.controls.set_opacity(if hovered { 1.0 } else { 0.0 });
+        self.controls.set_can_target(hovered);
+        self.controls.set_sensitive(hovered);
+    }
+    fn update_quality(&self, device: &Device, channel: u8) {
+        use reoling::StreamProfile::{Main, Sub};
+        let streams = device.channels.iter().find(|c| c.channel_id == channel).map(|c| c.streams.as_slice());
+        let supports = |profile| streams.is_none_or(|s| s.is_empty() || s.contains(&profile));
+        if !supports(self.profile.get()) { self.profile.set(if supports(Sub) { Sub } else { Main }); }
+        self.quality.set_active(self.profile.get() == Main);
+        self.quality.set_label(if self.profile.get() == Main { "Main" } else { "Sub" });
+        self.quality.set_sensitive(supports(Main) && supports(Sub));
+    }
+
     fn report(&self, status: Option<Status>) {
         if let Some(camera) = self.assigned.borrow().as_ref() {
             (self.on_status)(self.id, &camera.key, status);
         }
     }
     fn stop(&self) {
+        self.stop_audio();
         self.report(None);
         self.generation.set(self.generation.get() + 1);
+        self.playing_generation.set(None);
+        self.pending.borrow_mut().take();
         self.attempted.set(false);
         self.link.borrow_mut().take();
         self.video.reset();
+    }
+    fn accepts(&self, generation: u64) -> bool {
+        self.playing_generation.get() == Some(generation)
+            || self.pending.borrow().as_ref().is_some_and(|p| p.generation == generation)
+    }
+    fn finish_switch(&self, generation: u64) -> bool {
+        let ready = self.pending.borrow().as_ref()
+            .is_some_and(|p| p.generation == generation && p.video.has_picture());
+        if !ready { return false; }
+        let mut pending = self.pending.borrow_mut().take().unwrap();
+        self.video.take_picture_from(&pending.video);
+        self.stop_audio();
+        if let Some(audio) = pending.audio.take() {
+            audio.set_volume(self.audio_volume.get());
+            self.audio.replace(Some(audio));
+        }
+        self.link.replace(pending.link.take());
+        self.playing_generation.set(Some(generation));
+        self.playing_profile.set(pending.profile);
+        self.status.set_text("");
+        self.report(Some(Status::Streaming));
+        true
+    }
+    fn stream_failed(&self, generation: u64, reason: &str, status: Status) {
+        if self.pending.borrow().as_ref().is_some_and(|p| p.generation == generation) {
+            self.pending.borrow_mut().take();
+            if self.playing_generation.get().is_some() {
+                self.set_profile(self.playing_profile.get());
+                self.status.set_text(&format!("Quality change failed: {reason}"));
+                self.report(Some(Status::Streaming));
+                return;
+            }
+        } else if self.playing_generation.get() == Some(generation) {
+            self.stop_audio();
+            self.link.borrow_mut().take();
+            self.playing_generation.set(None);
+        } else {
+            return;
+        }
+        self.status.set_text(reason);
+        self.report(Some(status));
     }
     fn start(
         self: &Rc<Self>,
@@ -256,64 +389,80 @@ impl Tile {
         password: Option<String>,
         transport: UidTransport,
     ) {
-        self.stop();
+        self.stopped.set(false);
+        self.update_quality(&device, camera.channel);
+        self.pending.borrow_mut().take();
         self.attempted.set(true);
+        // Switching back while an upgrade is loading needs no reconnect.
+        if self.link.borrow().is_some() && self.profile.get() == self.playing_profile.get() {
+            self.status.set_text("");
+            return;
+        }
+        self.generation.set(self.generation.get() + 1);
         let generation = self.generation.get();
-        self.status.set_text("Connecting…");
-        self.report(Some(Status::Connecting));
+        *self.pending.borrow_mut() = Some(PendingStream {
+            generation, profile: self.profile.get(), video: VideoView::new(), link: None,
+            audio: Some(Arc::new(AudioOutput::new(0.0))),
+        });
+        if self.link.borrow().is_none() {
+            self.status.set_text("Connecting…");
+            self.report(Some(Status::Connecting));
+        } else {
+            self.status.set_text("");
+        }
+        // Playing reports an encoded frame queued to GStreamer. Wait for a
+        // drawable picture before retiring the stream still on screen.
+        let weak = Rc::downgrade(self);
+        let started = std::time::Instant::now();
+        glib::timeout_add_local(std::time::Duration::from_millis(20), move || {
+            let Some(tile) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if !tile.pending.borrow().as_ref().is_some_and(|p| p.generation == generation) {
+                return glib::ControlFlow::Break;
+            }
+            if tile.finish_switch(generation) { return glib::ControlFlow::Break; }
+            if started.elapsed() >= std::time::Duration::from_secs(20) {
+                let reason = "Stream did not produce video; Retry streams";
+                tile.stream_failed(generation, reason, Status::Failed(reason.into()));
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let password = match password {
                 Some(p) => Some(p),
                 None => secrets::lookup(device.key.clone()).await,
             };
-            let Some(tile) = weak.upgrade().filter(|t| t.generation.get() == generation) else {
-                return;
-            };
+            let Some(tile) = weak.upgrade().filter(|t| t.accepts(generation)) else { return };
             let Some(password) = password else {
-                tile.status
-                    .set_text("Use the device menu to log in, then Retry streams");
-                tile.report(Some(Status::LoginNeeded("No saved password".into())));
+                tile.stream_failed(generation, "Use the device menu to log in, then Retry streams",
+                    Status::LoginNeeded("No saved password".into()));
                 return;
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel::<bridge::SinkRequest>(1);
             let (replay_tx, _replay_rx) = tokio::sync::mpsc::channel(1);
             let link = bridge::spawn_device(
-                device.target,
-                device.username,
-                password,
-                transport,
-                tx,
-                replay_tx,
-                Arc::new(AudioOutput::new(0.0)),
+                device.target, device.username, password, transport, tx, replay_tx,
+                tile.pending.borrow().as_ref().unwrap().audio.as_ref().unwrap().clone(),
             );
             let events = link.events.clone();
-            *tile.link.borrow_mut() = Some(link);
-            let profile = device
-                .channels
-                .iter()
-                .find(|c| c.channel_id == camera.channel)
-                .and_then(|c| c.streams.last())
-                .copied()
-                .unwrap_or(reoling::StreamProfile::Sub);
+            tile.pending.borrow_mut().as_mut().unwrap().link = Some(link);
             let weak_sink = weak.clone();
             glib::spawn_future_local(async move {
                 while let Some((codec, reply)) = rx.recv().await {
-                    let Some(t) = weak_sink
-                        .upgrade()
-                        .filter(|t| t.generation.get() == generation)
-                    else {
-                        break;
+                    let Some(t) = weak_sink.upgrade().filter(|t| t.accepts(generation)) else { break };
+                    let sink = if t.playing_generation.get() == Some(generation) {
+                        t.video.ensure_sink_for(codec)
+                    } else {
+                        t.pending.borrow().as_ref().unwrap().video.ensure_sink_for(codec)
                     };
-                    let _ = reply.send(t.video.ensure_sink_for(codec));
+                    let _ = reply.send(sink);
                 }
             });
             drop(tile);
-            let mut ended = false;
             while let Ok(event) = events.recv().await {
-                let Some(t) = weak.upgrade().filter(|t| t.generation.get() == generation) else {
-                    break;
-                };
+                let Some(t) = weak.upgrade().filter(|t| t.accepts(generation)) else { return };
+                let playing = t.playing_generation.get() == Some(generation);
                 match event {
                     DeviceEvent::Alarms(alarms) => (t.on_alarms)(t.id, &camera.key, &alarms),
                     DeviceEvent::Channels(channels) => {
@@ -323,38 +472,29 @@ impl Tile {
                         (t.on_alarms)(t.id, &camera.key, &offline);
                     }
                     DeviceEvent::Connected(_) => {
-                        t.report(Some(Status::Connected));
-                        if let Some(link) = t.link.borrow().as_ref() {
-                            link.play(camera.channel, profile);
+                        if t.link.borrow().is_none() { t.report(Some(Status::Connected)); }
+                        if let Some(pending) = t.pending.borrow().as_ref().filter(|p| p.generation == generation) {
+                            if let Some(link) = &pending.link { link.play(camera.channel, pending.profile); }
                         }
                     }
-                    DeviceEvent::Playing => {
+                    DeviceEvent::Playing if playing => {
                         t.status.set_text("");
                         t.report(Some(Status::Streaming));
                     }
                     DeviceEvent::LoginRejected => {
-                        t.status.set_text("Login rejected; update login in sidebar");
-                        t.report(Some(Status::LoginNeeded("Login rejected".into())));
-                        t.link.borrow_mut().take();
-                        ended = true;
-                        break;
+                        t.stream_failed(generation, "Login rejected; update login in sidebar",
+                            Status::LoginNeeded("Login rejected".into()));
+                        return;
                     }
                     DeviceEvent::Lost(reason) | DeviceEvent::PlayFailed(reason) => {
-                        t.status.set_text(&reason);
-                        t.report(Some(Status::Failed(reason)));
-                        t.link.borrow_mut().take();
-                        ended = true;
-                        break;
+                        t.stream_failed(generation, &reason, Status::Failed(reason.clone()));
+                        return;
                     }
                     _ => {}
                 }
             }
-            if !ended {
-                if let Some(t) = weak.upgrade().filter(|t| t.generation.get() == generation) {
-                    t.status.set_text("Connection ended; Retry streams");
-                    t.report(Some(Status::Failed("Connection ended".into())));
-                    t.link.borrow_mut().take();
-                }
+            if let Some(t) = weak.upgrade() {
+                t.stream_failed(generation, "Connection ended; Retry streams", Status::Failed("Connection ended".into()));
             }
         });
     }
@@ -370,10 +510,14 @@ pub struct MultiView {
     on_status: StreamStatus,
     on_alarms: StreamAlarms,
     pub root: GtkBox,
+    pub layout_controls: GtkBox,
+    changed: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+    stretch: Cell<bool>,
     grid: gtk4::Grid,
     config: RefCell<Config>,
     tiles: RefCell<Vec<Rc<Tile>>>,
     pub active: Cell<bool>,
+    volume: Cell<f64>,
     pending_fill: Cell<bool>,
     catalog: Catalog,
     transport: UidTransport,
@@ -384,11 +528,27 @@ pub struct MultiView {
 impl MultiView {
     pub fn new(catalog: Catalog, transport: UidTransport, on_status: StreamStatus, on_alarms: StreamAlarms) -> Rc<Self> {
         let config = Config::load();
+        let changed: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let changes = changed.clone();
+        let on_status: StreamStatus = Rc::new(move |id, key, status| {
+            on_status(id, key, status);
+            let changes = changes.clone();
+            glib::idle_add_local_once(move || { if let Some(f) = changes.borrow().as_ref() { f(); } });
+        });
         let root = GtkBox::new(Orientation::Vertical, 6);
-        let bar = GtkBox::new(Orientation::Horizontal, 6);
+        let controls = gtk4::FlowBox::new();
+        controls.add_css_class("multi-view-controls");
+        controls.set_selection_mode(gtk4::SelectionMode::None);
+        controls.set_homogeneous(false);
+        controls.set_min_children_per_line(1);
+        controls.set_max_children_per_line(8);
+        controls.set_column_spacing(6);
+        controls.set_row_spacing(6);
+        controls.set_halign(gtk4::Align::End);
+        controls.set_valign(gtk4::Align::End);
         let layouts = GtkBox::new(Orientation::Horizontal, 0);
         layouts.add_css_class("linked");
-        let buttons: Vec<_> = [0, 3, 1, 2]
+        let buttons: Vec<_> = [4, 0, 3, 1, 2]
             .into_iter()
             .map(|i| (i, layout_button(i)))
             .collect();
@@ -406,11 +566,7 @@ impl MultiView {
             .set_active(true);
         let configure = gtk4::Button::with_label("Configure Layout");
         let retry = gtk4::Button::with_label("Retry streams");
-        bar.append(&layouts);
-        bar.append(&configure);
-        bar.append(&retry);
-        root.append(&bar);
-        let presets = GtkBox::new(Orientation::Horizontal, 6);
+        configure.set_tooltip_text(Some("Fill a new layout, then drag cameras onto tiles to rearrange them. × clears a tile."));
         let preset = gtk4::DropDown::from_strings(&["No saved presets"]);
         let load = gtk4::Button::with_label("Load preset");
         let name = gtk4::Entry::new();
@@ -418,24 +574,26 @@ impl MultiView {
         let save = gtk4::Button::with_label("Save preset");
         let delete = gtk4::Button::with_label("Delete preset");
         for child in [
+            configure.clone().upcast(),
+            retry.clone().upcast(),
             preset.clone().upcast::<gtk4::Widget>(),
             load.clone().upcast(),
             name.clone().upcast(),
             save.clone().upcast(),
             delete.clone().upcast(),
         ] {
-            presets.append(&child);
+            controls.insert(&child, -1);
         }
-        root.append(&presets);
-        let notice = gtk4::Label::new(Some(
-            "Configure a layout, then drag cameras from the sidebar onto tiles.",
-        ));
+        let notice = gtk4::Label::new(None);
         notice.set_wrap(true);
-        root.append(&notice);
+        notice.set_visible(false);
+        notice.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
         let grid = gtk4::Grid::new();
         let css = gtk4::CssProvider::new();
         css.load_from_data(
-            ".multi-view-tile { background-color: mix(@theme_bg_color, white, 0.10); border-radius: 0; }",
+            ".multi-view-tile { background-color: mix(@theme_bg_color, white, 0.10); border: 2px solid transparent; border-radius: 0; }
+             .multi-view-tile.active-tile { border-color: #3584e4; }
+             .multi-view-controls > flowboxchild { padding: 0; }",
         );
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -450,14 +608,35 @@ impl MultiView {
         grid.set_row_spacing(4);
         grid.set_vexpand(true);
         root.append(&grid);
+        let layout_controls = GtkBox::new(Orientation::Horizontal, 6);
+        layout_controls.append(&layouts);
+        let menu = gtk4::MenuButton::new();
+        menu.set_icon_name("open-menu-symbolic");
+        menu.set_tooltip_text(Some("Layout configuration and presets"));
+        let popup = gtk4::Popover::new();
+        let content = GtkBox::new(Orientation::Vertical, 6);
+        for edge in [&content] {
+            edge.set_margin_top(8); edge.set_margin_bottom(8);
+            edge.set_margin_start(8); edge.set_margin_end(8);
+        }
+        controls.set_max_children_per_line(2);
+        content.append(&controls);
+        content.append(&notice);
+        popup.set_child(Some(&content));
+        menu.set_popover(Some(&popup));
+        layout_controls.append(&menu);
         let this = Rc::new(Self {
             on_status,
             on_alarms,
             root,
+            layout_controls,
+            changed,
+            stretch: Cell::new(false),
             grid,
             config: RefCell::new(config),
             tiles: RefCell::new(vec![]),
             active: Cell::new(false),
+            volume: Cell::new(0.5),
             pending_fill: Cell::new(false),
             catalog,
             transport,
@@ -470,8 +649,14 @@ impl MultiView {
             button.connect_toggled(move |button| {
                 if button.is_active() {
                     if let Some(m) = w.upgrade() {
-                        m.pending_fill.set(false);
-                        m.config.borrow_mut().selected = index;
+                        let selected = m.selected_camera();
+                        let mut c = m.config.borrow_mut();
+                        c.selected = index;
+                        if index == 4 {
+                            if let Some(camera) = selected { c.slots[4][0] = Some(camera); c.configured[4] = true; }
+                        }
+                        m.pending_fill.set(index != 4 && !c.configured[index]);
+                        drop(c);
                         m.save();
                         m.rebuild();
                     }
@@ -479,11 +664,11 @@ impl MultiView {
             });
         }
         let w = Rc::downgrade(&this);
-        configure.connect_clicked(move |_| { if let Some(m)=w.upgrade() { let i=m.config.borrow().selected; if !m.config.borrow().configured[i] { m.pending_fill.set(true); m.refresh(); } else { m.notice.set_text("Drag a camera onto a tile to replace it. × clears it. Changes are remembered automatically."); } } });
+        configure.connect_clicked(move |_| { if let Some(m)=w.upgrade() { let i=m.config.borrow().selected; if !m.config.borrow().configured[i] { m.pending_fill.set(true); m.refresh(); } } });
         let w = Rc::downgrade(&this);
         retry.connect_clicked(move |_| {
             if let Some(m) = w.upgrade() {
-                m.rebuild();
+                m.restart();
             }
         });
         let w = Rc::downgrade(&this);
@@ -523,6 +708,77 @@ impl MultiView {
         this.rebuild();
         this
     }
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        *self.changed.borrow_mut() = Some(Box::new(f));
+    }
+    fn changed(&self) {
+        let changed = self.changed.clone();
+        glib::idle_add_local_once(move || { if let Some(f) = changed.borrow().as_ref() { f(); } });
+    }
+    pub fn is_single(&self) -> bool { self.config.borrow().selected == 4 }
+    fn selected_tile(&self) -> Option<Rc<Tile>> {
+        self.tiles.borrow().iter().find(|tile| tile.selected.get()).cloned()
+    }
+    pub fn selected_camera(&self) -> Option<Camera> {
+        self.selected_tile().and_then(|tile| tile.assigned.borrow().clone())
+    }
+    pub fn selected_video(&self) -> Option<Rc<VideoView>> {
+        self.selected_tile().map(|tile| tile.video.clone())
+    }
+    pub fn selected_running(&self) -> bool {
+        self.selected_tile().is_some_and(|tile| tile.playing_generation.get().is_some())
+    }
+    pub fn selected_stopped(&self) -> bool {
+        self.selected_tile().is_some_and(|tile| tile.assigned.borrow().is_some() && tile.stopped.get())
+    }
+    pub fn selected_profile(&self) -> Option<reoling::StreamProfile> {
+        self.selected_tile().map(|tile| tile.profile.get())
+    }
+    pub fn set_selected_profile(self: &Rc<Self>, profile: reoling::StreamProfile) {
+        if let Some(tile) = self.selected_tile() {
+            tile.set_profile(profile);
+            tile.attempted.set(false);
+            self.refresh();
+            self.changed();
+        }
+    }
+    pub fn toggle_selected(self: &Rc<Self>) {
+        if let Some(tile) = self.selected_tile() {
+            if tile.attempted.get() {
+                tile.stop();
+                tile.stopped.set(true);
+                tile.status.set_text("Stopped");
+            } else { tile.stopped.set(false); self.refresh(); }
+            self.changed();
+        }
+    }
+    pub fn assign_selected(self: &Rc<Self>, camera: Camera) {
+        if let Some(tile) = self.selected_tile() {
+            self.assign(tile.index.get(), Some(camera));
+            self.changed();
+        }
+    }
+    pub fn remember_single(&self, camera: Camera) {
+        let mut c = self.config.borrow_mut();
+        c.slots[4][0] = Some(camera.clone());
+        c.configured[4] = true;
+        let single = c.selected == 4;
+        drop(c);
+        if single {
+            if let Some(tile) = self.selected_tile() { *tile.assigned.borrow_mut() = Some(camera); }
+        }
+        self.save();
+    }
+    pub fn set_stretch(&self, stretch: bool) {
+        self.stretch.set(stretch);
+        for tile in self.tiles.borrow().iter() { tile.video.widget().set_keep_aspect_ratio(!stretch); }
+    }
+    pub fn restart(self: &Rc<Self>) {
+        self.stop_all();
+        for tile in self.tiles.borrow().iter() { tile.stopped.set(false); }
+        self.rebuild();
+    }
+
     fn save(&self) {
         if let Err(e) = self.config.borrow().save() {
             self.notice.set_text(&format!("Could not save layout: {e}"));
@@ -588,51 +844,54 @@ impl MultiView {
             tile.stop();
         }
     }
-    pub fn refresh(self: &Rc<Self>) {
-        if !self.active.get() {
-            return;
+    // Resolve a new layout before matching tiles, so its streams can be reused.
+    fn fill_pending(&self, devices: &[Device]) -> bool {
+        if !self.pending_fill.get() { return false; }
+        if devices.is_empty() {
+            self.notice
+                .set_text("Waiting for devices and channel lists…");
+            return false;
         }
+        let mut cameras = vec![];
+        for d in devices {
+            if d.multi_channel && d.channels.is_empty() {
+                continue;
+            }
+            if d.channels.is_empty() {
+                cameras.push(Camera {
+                    key: d.key.clone(),
+                    channel: d.channel,
+                });
+            } else {
+                cameras.extend(d.channels.iter().filter(|c| c.online).map(|c| Camera {
+                    key: d.key.clone(),
+                    channel: c.channel_id,
+                }));
+            }
+        }
+        if cameras.is_empty() {
+            self.notice
+                .set_text("No cameras available yet. Log in using the sidebar.");
+            return false;
+        }
+        let mut c = self.config.borrow_mut();
+        let i = c.selected;
+        c.slots[i] = cameras
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::repeat(None))
+            .take(cells(i).len())
+            .collect();
+        c.configured[i] = true;
+        drop(c);
+        self.pending_fill.set(false);
+        self.save();
+        true
+    }
+    pub fn refresh(self: &Rc<Self>) {
+        if !self.active.get() { return; }
         let (devices, passwords) = (self.catalog)();
-        if self.pending_fill.get() {
-            if devices.is_empty() {
-                self.notice
-                    .set_text("Waiting for devices and channel lists…");
-                return;
-            }
-            let mut cameras = vec![];
-            for d in &devices {
-                if d.multi_channel && d.channels.is_empty() {
-                    continue;
-                }
-                if d.channels.is_empty() {
-                    cameras.push(Camera {
-                        key: d.key.clone(),
-                        channel: d.channel,
-                    });
-                } else {
-                    cameras.extend(d.channels.iter().filter(|c| c.online).map(|c| Camera {
-                        key: d.key.clone(),
-                        channel: c.channel_id,
-                    }));
-                }
-            }
-            if cameras.is_empty() {
-                self.notice
-                    .set_text("No cameras available yet. Log in using the sidebar.");
-                return;
-            }
-            let mut c = self.config.borrow_mut();
-            let i = c.selected;
-            c.slots[i] = cameras
-                .into_iter()
-                .map(Some)
-                .chain(std::iter::repeat(None))
-                .take(cells(i).len())
-                .collect();
-            c.configured[i] = true;
-            drop(c);
-            self.pending_fill.set(false);
-            self.save();
+        if self.fill_pending(&devices) {
             self.rebuild();
             return;
         }
@@ -647,7 +906,7 @@ impl MultiView {
                     .set_text("Device unavailable; replace or clear this tile");
                 continue;
             }
-            if tile.attempted.get() {
+            if tile.attempted.get() || tile.stopped.get() {
                 continue;
             }
             if let Some(d) = devices.iter().find(|d| d.key == camera.key) {
@@ -681,7 +940,10 @@ impl MultiView {
         self.save();
         let tile = self.tiles.borrow()[index].clone();
         tile.stop();
+        tile.stopped.set(false);
         *tile.assigned.borrow_mut() = camera;
+        tile.set_profile(default_profile(i, index));
+        tile.quality.set_sensitive(tile.assigned.borrow().is_some());
         tile.title.set_text(&format!("Tile {}", index + 1));
         tile.status.set_text(if tile.assigned.borrow().is_some() {
             "Waiting…"
@@ -690,41 +952,83 @@ impl MultiView {
         });
         self.refresh();
     }
-    fn promote(&self, index: usize) {
+    fn select_tile(&self, index: usize) {
+        let tiles = self.tiles.borrow();
+        if index >= tiles.len() { return; }
+        if tiles[index].selected.get() { return; }
+        // Silence the old selection before enabling the new one.
+        for tile in tiles.iter() {
+            tile.set_audio_volume(0.0);
+            tile.selected.set(false);
+            tile.root.remove_css_class("active-tile");
+        }
+        let tile = &tiles[index];
+        tile.selected.set(true);
+        tile.root.add_css_class("active-tile");
+        if self.active.get() { tile.set_audio_volume(self.volume.get()); }
+        drop(tiles);
+        self.changed();
+    }
+    pub fn set_volume(&self, volume: f64) {
+        self.volume.set(volume);
+        for tile in self.tiles.borrow().iter() {
+            tile.set_audio_volume(if self.active.get() && tile.selected.get() { volume } else { 0.0 });
+        }
+    }
+
+    fn swap_tiles(self: &Rc<Self>, a: usize, b: usize) {
         let mut config = self.config.borrow_mut();
         let layout = config.selected;
-        if !matches!(layout, 1 | 2)
-            || index == 0
-            || index >= config.slots[layout].len()
-            || config.slots[layout][index].is_none()
-        {
-            return;
-        }
-        config.slots[layout].swap(0, index);
+        if a == b || a >= config.slots[layout].len() || b >= config.slots[layout].len() { return; }
+        config.slots[layout].swap(a, b);
         config.configured[layout] = true;
         drop(config);
         self.pending_fill.set(false);
-        // Move the existing widgets and sessions, keeping streams playing.
-        // Callbacks read each tile's current index after every swap.
         let mut tiles = self.tiles.borrow_mut();
-        self.grid.remove(&tiles[0].root);
-        self.grid.remove(&tiles[index].root);
-        tiles.swap(0, index);
+        self.grid.remove(&tiles[a].root);
+        self.grid.remove(&tiles[b].root);
+        tiles.swap(a, b);
         let positions = cells(layout);
-        for i in [0, index] {
+        for i in [a, b] {
             tiles[i].index.set(i);
-            if tiles[i].assigned.borrow().is_none() {
-                tiles[i].title.set_text(&format!("Tile {}", i + 1));
+            tiles[i].hover(false);
+            let profile = default_profile(layout, i);
+            if matches!(layout, 1 | 2) && tiles[i].assigned.borrow().is_some()
+                && tiles[i].profile.get() != profile
+            {
+                tiles[i].set_profile(profile);
+                // Warm the destination's quality while the current stream plays.
+                if self.active.get() { tiles[i].attempted.set(false); }
             }
+            if tiles[i].assigned.borrow().is_none() { tiles[i].title.set_text(&format!("Tile {}", i + 1)); }
             let (x, y, w, h) = positions[i];
             self.grid.attach(&tiles[i].root, x, y, w, h);
         }
         drop(tiles);
         self.save();
+        self.refresh();
+        self.changed();
+    }
+
+    fn drop_tile(self: &Rc<Self>, payload: &str, target: usize) -> bool {
+        let Some(id) = payload.strip_prefix("reoling-tile:").and_then(|s| s.parse::<u64>().ok()) else { return false };
+        let source = self.tiles.borrow().iter().position(|t| t.id == id);
+        let Some(source) = source else { return false };
+        self.swap_tiles(source, target);
+        true
     }
 
     fn rebuild(self: &Rc<Self>) {
-        self.tiles.borrow_mut().clear();
+        if self.active.get() && self.pending_fill.get() {
+            self.fill_pending(&(self.catalog)().0);
+        }
+        let selected_id = self.selected_tile().map(|tile| tile.id);
+        let mut previous = std::mem::take(&mut *self.tiles.borrow_mut());
+        for tile in &previous {
+            tile.set_audio_volume(0.0);
+            tile.selected.set(false);
+            tile.root.remove_css_class("active-tile");
+        }
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
@@ -733,6 +1037,21 @@ impl MultiView {
         let slots = c.slots[layout].clone();
         drop(c);
         for (index, (x, y, w, h)) in cells(layout).into_iter().enumerate() {
+            // Match by device and channel, not by slot. Consume each match once
+            // because a camera may appear more than once in a saved layout.
+            let matches = |tile: &Rc<Tile>| *tile.assigned.borrow() == slots[index];
+            let selected = previous.iter().position(|tile| Some(tile.id) == selected_id && matches(tile));
+            let old = if layout == 4 { selected } else { None }
+                .or_else(|| previous.iter().position(matches));
+            if let Some(old) = old {
+                let tile = previous.remove(old);
+                tile.index.set(index);
+                tile.hover(false);
+                if slots[index].is_none() { tile.title.set_text(&format!("Tile {}", index + 1)); }
+                self.grid.attach(&tile.root, x, y, w, h);
+                self.tiles.borrow_mut().push(tile);
+                continue;
+            }
             let root = GtkBox::new(Orientation::Vertical, 2);
             root.add_css_class("multi-view-tile");
             root.set_hexpand(true);
@@ -742,10 +1061,18 @@ impl MultiView {
             title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             title.set_hexpand(true);
             let clear = gtk4::Button::with_label("×");
+            clear.set_tooltip_text(Some("Clear tile"));
+            let controls = GtkBox::new(Orientation::Horizontal, 2);
+            let quality = gtk4::ToggleButton::with_label("Sub");
+            quality.set_tooltip_text(Some("Switch between Main and Sub stream"));
+            quality.set_sensitive(slots[index].is_some());
+            controls.append(&quality);
+            controls.append(&clear);
             header.append(&title);
-            header.append(&clear);
+            header.append(&controls);
             root.append(&header);
             let video = Rc::new(VideoView::new());
+            video.widget().set_keep_aspect_ratio(!self.stretch.get());
             video.widget().set_hexpand(true);
             video.widget().set_vexpand(true);
             let overlay = gtk4::Overlay::new();
@@ -770,46 +1097,89 @@ impl MultiView {
                 root,
                 video,
                 title,
+                controls,
+                quality,
+                clear: clear.clone(),
+                profile: Cell::new(default_profile(layout, index)),
                 status,
                 assigned: RefCell::new(slots[index].clone()),
                 link: RefCell::new(None),
                 generation: Cell::new(0),
+                playing_generation: Cell::new(None),
+                playing_profile: Cell::new(default_profile(layout, index)),
+                pending: RefCell::new(None),
                 attempted: Cell::new(false),
+                stopped: Cell::new(false),
+                selected: Cell::new(false),
+                audio_volume: Cell::new(0.0),
+                audio: RefCell::new(None),
+            });
+            tile.set_profile(default_profile(layout, index));
+            tile.hover(false);
+            let motion = gtk4::EventControllerMotion::new();
+            let weak_tile = Rc::downgrade(&tile);
+            motion.connect_enter(move |_, _, _| { if let Some(t) = weak_tile.upgrade() { t.hover(true); } });
+            let weak_tile = Rc::downgrade(&tile);
+            motion.connect_leave(move |_| { if let Some(t) = weak_tile.upgrade() { t.hover(false); } });
+            tile.root.add_controller(motion);
+            let weak = Rc::downgrade(self);
+            let weak_tile = Rc::downgrade(&tile);
+            tile.quality.connect_clicked(move |button| {
+                if let (Some(m), Some(t)) = (weak.upgrade(), weak_tile.upgrade()) {
+                    if t.assigned.borrow().is_none() { return; }
+                    t.profile.set(if button.is_active() { reoling::StreamProfile::Main } else { reoling::StreamProfile::Sub });
+                    button.set_label(if button.is_active() { "Main" } else { "Sub" });
+                    t.attempted.set(false);
+                    m.refresh();
+                }
             });
             let weak = Rc::downgrade(self);
             let weak_tile = Rc::downgrade(&tile);
-            clear.connect_clicked(move |_| {
+            tile.clear.connect_clicked(move |_| {
                 if let (Some(m), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) {
                     m.assign(tile.index.get(), None);
                 }
             });
             for target in [
                 tile.video.widget().clone().upcast::<gtk4::Widget>(),
-                tile.title.clone().upcast(),
+                tile.title.clone().upcast::<gtk4::Widget>(),
             ] {
                 let click = gtk4::GestureClick::new();
                 click.set_button(1);
                 let weak = Rc::downgrade(self);
                 let weak_tile = Rc::downgrade(&tile);
                 // A pan claims the sequence, cancelling this click. The
-                // remove button has its own handler and never promotes.
+                // controls have their own handlers and do not select a tile.
                 click.connect_released(move |_, presses, _, _| {
                     if presses == 1 {
                         if let (Some(m), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) {
-                            m.promote(tile.index.get());
+                            m.select_tile(tile.index.get());
                         }
                     }
                 });
                 target.add_controller(click);
+                let source = gtk4::DragSource::new();
+                source.set_actions(gdk::DragAction::MOVE);
+                let weak_tile = Rc::downgrade(&tile);
+                source.connect_prepare(move |_, _, _| {
+                    let tile = weak_tile.upgrade()?;
+                    tile.assigned.borrow().as_ref()?;
+                    Some(gdk::ContentProvider::for_value(&format!("reoling-tile:{}", tile.id).to_value()))
+                });
+                drag_label(&source, &tile.title);
+                target.add_controller(source);
             }
-            let drop = gtk4::DropTarget::new(String::static_type(), gdk::DragAction::COPY);
+            let drop = gtk4::DropTarget::new(String::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
             let weak = Rc::downgrade(self);
             let weak_tile = Rc::downgrade(&tile);
             drop.connect_drop(move |_, v, _, _| {
                 let Some(m) = weak.upgrade() else {
                     return false;
                 };
-                let Some(camera) = v.get::<String>().ok().and_then(|s| Camera::decode(&s)) else {
+                let Some(tile) = weak_tile.upgrade() else { return false; };
+                let Ok(payload) = v.get::<String>() else { return false; };
+                if payload.starts_with("reoling-tile:") { return m.drop_tile(&payload, tile.index.get()); }
+                let Some(camera) = Camera::decode(&payload) else {
                     return false;
                 };
                 let (devices, _) = (m.catalog)();
@@ -830,14 +1200,196 @@ impl MultiView {
             self.grid.attach(&tile.root, x, y, w, h);
             self.tiles.borrow_mut().push(tile);
         }
+        // Stop removed cameras even if a callback still holds a tile reference.
+        for tile in previous { tile.stop(); }
+        self.select_tile(0);
         self.refresh_presets();
         self.refresh();
+        self.changed();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires GTK, GStreamer and temporary XDG_CONFIG_HOME"]
+    fn layout_changes_preserve_streams_and_only_stop_removed_cameras() {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME").unwrap();
+        assert!(std::path::Path::new(&config_dir).starts_with(std::env::temp_dir()));
+        gtk4::init().unwrap();
+        gstreamer::init().unwrap();
+        let mut device = Device::new(bridge::ConnectTarget::Uid("test-only".into()));
+        device.key = "abcdef".into();
+        device.channel = 7;
+        let view = MultiView::new(Box::new(move || (vec![device.clone()], Default::default())),
+            UidTransport::Udp, Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+        let choose = |layout| {
+            let mut child = view.layout_controls.first_child().unwrap().first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if widget.widget_name() == format!("layout-{layout}") {
+                    widget.downcast::<gtk4::ToggleButton>().unwrap().emit_clicked();
+                    return;
+                }
+            }
+            panic!("missing layout button");
+        };
+        let camera = |channel| Some(Camera { key: "abcdef".into(), channel });
+        {
+            let mut config = view.config.borrow_mut();
+            config.slots[3] = (0..9).map(camera).collect();
+            config.configured[3] = true;
+        }
+        choose(3);
+        let original = view.tiles.borrow().clone();
+        for (index, tile) in original.iter().enumerate() {
+            tile.attempted.set(true);
+            tile.generation.set(10 + index as u64);
+            tile.playing_generation.set(Some(tile.generation.get()));
+            tile.link.replace(Some(DeviceLink::disconnected_for_test()));
+        }
+        view.active.set(true);
+        view.set_volume(0.65);
+        let kept = original[7].clone();
+        let audio = Arc::new(AudioOutput::new(0.0));
+        kept.audio.replace(Some(audio.clone()));
+        kept.video.ensure_sink_for(reoling::VideoType::H264);
+        let picture = kept.video.widget().paintable();
+        kept.pending.replace(Some(PendingStream {
+            generation: 99, profile: reoling::StreamProfile::Main, video: VideoView::new(),
+            link: Some(DeviceLink::disconnected_for_test()), audio: None,
+        }));
+        {
+            let mut config = view.config.borrow_mut();
+            config.slots[0] = vec![camera(7), camera(2), camera(7), None];
+            config.configured[0] = true;
+        }
+        choose(0);
+        assert!(Rc::ptr_eq(&kept, &view.tiles.borrow()[0]));
+        assert!(Rc::ptr_eq(&original[2], &view.tiles.borrow()[1]));
+        assert!(!Rc::ptr_eq(&kept, &view.tiles.borrow()[2]), "duplicate slots own distinct streams");
+        assert_eq!(kept.generation.get(), 17);
+        assert_eq!(kept.playing_generation.get(), Some(17));
+        assert!(kept.link.borrow().is_some());
+        assert_eq!(kept.pending.borrow().as_ref().unwrap().generation, 99);
+        assert_eq!(kept.video.widget().paintable(), picture);
+        assert_eq!(audio.volume(), 0.65);
+        assert!(original[0].link.borrow().is_none());
+        assert!(original[0].playing_generation.get().is_none());
+        // Keep the selected instance even when another tile shows that camera.
+        view.swap_tiles(0, 2);
+        assert!(Rc::ptr_eq(&kept, &view.tiles.borrow()[2]));
+        // A selected camera moves to 1×1 without resetting its Sub stream,
+        // its pending quality change, or its decoder.
+        choose(4);
+        assert_eq!(view.tiles.borrow().len(), 1);
+        assert!(Rc::ptr_eq(&kept, &view.tiles.borrow()[0]));
+        assert_eq!(kept.profile.get(), reoling::StreamProfile::Sub);
+        assert_eq!(kept.playing_generation.get(), Some(17));
+        assert_eq!(kept.video.widget().paintable(), picture);
+        assert_eq!(audio.volume(), 0.65);
+        // Growing a previously unused layout must fill it before matching.
+        choose(1);
+        assert!(Rc::ptr_eq(&kept, &view.tiles.borrow()[0]));
+        assert_eq!(kept.playing_generation.get(), Some(17));
+        assert_eq!(kept.index.get(), 0);
+        view.restart();
+        assert!(kept.playing_generation.get().is_none(), "Retry explicitly retires existing streams");
+        assert!(kept.pending.borrow().as_ref().is_none_or(|pending| pending.generation != 99));
+        view.stop_all();
+    }
+    #[test]
+    #[ignore = "requires display, ffmpeg, gtk4paintablesink and temporary XDG_CONFIG_HOME"]
+    fn quality_handoff_keeps_live_video_until_replacement_is_drawable() {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME").unwrap();
+        assert!(std::path::Path::new(&config_dir).starts_with(std::env::temp_dir()));
+        gtk4::init().unwrap();
+        gstreamer::init().unwrap();
+        let view = MultiView::new(Box::new(|| (vec![], Default::default())), UidTransport::Udp,
+            Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+        let tile = view.tiles.borrow()[0].clone();
+        let frame = |size: &str| {
+            let output = std::process::Command::new("ffmpeg").args([
+                "-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=25"),
+                "-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-f", "h264", "pipe:1",
+            ]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            reoling::VideoFrame { video_type: reoling::VideoType::H264, is_keyframe: true,
+                microseconds: 0, data: output.stdout }
+        };
+        let pump = |until: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !until() {
+                assert!(std::time::Instant::now() < deadline, "video did not become drawable");
+                while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let feed = |sink: &super::super::video_view::VideoSink, mut frame: reoling::VideoFrame| {
+            for i in 0..100 { frame.microseconds = i * 40_000; sink.push_frame(&frame); }
+        };
+        let sub = tile.video.ensure_sink_for(reoling::VideoType::H264);
+        feed(&sub, frame("160x90"));
+        pump(&|| tile.video.has_picture());
+        tile.playing_generation.set(Some(1));
+        tile.playing_profile.set(reoling::StreamProfile::Sub);
+        tile.set_audio_volume(0.65);
+        let old_audio = Arc::new(AudioOutput::new(0.65));
+        tile.audio.replace(Some(old_audio.clone()));
+        let old_picture = tile.video.widget().paintable().unwrap();
+        let updates = Rc::new(Cell::new(0));
+        let updated = updates.clone();
+        old_picture.connect_invalidate_contents(move |_| updated.set(updated.get() + 1));
+        let stage = |generation| {
+            tile.set_profile(reoling::StreamProfile::Main);
+            *tile.pending.borrow_mut() = Some(PendingStream { generation,
+                profile: reoling::StreamProfile::Main, video: VideoView::new(), link: None,
+                audio: Some(Arc::new(AudioOutput::new(0.0))) });
+        };
+        stage(2);
+        assert_eq!(tile.pending.borrow().as_ref().unwrap().audio.as_ref().unwrap().volume(), 0.0);
+        assert!(!tile.finish_switch(2));
+        pump(&|| updates.get() > 2);
+        assert_eq!(tile.video.widget().paintable().unwrap(), old_picture);
+        tile.stream_failed(2, "test failure", Status::Failed("test failure".into()));
+        assert_eq!(tile.profile.get(), reoling::StreamProfile::Sub);
+        assert_eq!(tile.video.widget().paintable().unwrap(), old_picture);
+        assert!(tile.accepts(1));
+        assert!(!tile.accepts(2));
+        assert_eq!(old_audio.volume(), 0.65);
+        stage(3);
+        let main = tile.pending.borrow().as_ref().unwrap().video.ensure_sink_for(reoling::VideoType::H264);
+        // A pipeline alone, even after receiving encoded data, is not ready.
+        assert!(!tile.finish_switch(3));
+        feed(&main, frame("320x180"));
+        assert_eq!(tile.video.widget().paintable().unwrap(), old_picture);
+        pump(&|| tile.finish_switch(3));
+        assert_eq!(tile.video.widget().paintable().unwrap().intrinsic_width(), 320);
+        assert_eq!(tile.playing_profile.get(), reoling::StreamProfile::Main);
+        assert!(!tile.accepts(1));
+        assert!(tile.accepts(3));
+        assert_eq!(old_audio.volume(), 0.0);
+        let new_audio = tile.audio.borrow().as_ref().unwrap().clone();
+        assert_eq!(new_audio.volume(), 0.65);
+        // Late events from the retired stream cannot clear the new one.
+        tile.stream_failed(1, "late failure", Status::Failed("late failure".into()));
+        assert_eq!(tile.playing_generation.get(), Some(3));
+        stage(4);
+        tile.stop();
+        assert!(!tile.finish_switch(4));
+        assert!(!tile.accepts(3));
+        assert!(!tile.accepts(4));
+        assert_eq!(new_audio.volume(), 0.0);
+        assert!(tile.video.widget().paintable().is_none());
+        // Allow asynchronous pipeline teardown to finish on the GTK loop.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < end {
+            while glib::MainContext::default().pending() { glib::MainContext::default().iteration(false); }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     #[test]
     #[ignore = "requires a display and a temporary XDG_CONFIG_HOME"]
     fn layout_controls_save_restore_and_clear_only_one_tile() {
@@ -854,7 +1406,14 @@ mod tests {
             }),
             Rc::new(|_, _, _| {}),
         );
-        let group = view.root.first_child().unwrap().first_child().unwrap();
+        let group = view.layout_controls.first_child().unwrap();
+        let menu = view.layout_controls.last_child().unwrap().downcast::<gtk4::MenuButton>().unwrap();
+        let popup = menu.popover().unwrap();
+        let controls = popup.child().unwrap().first_child().unwrap().downcast::<gtk4::FlowBox>().unwrap();
+        assert_eq!(view.root.first_child().unwrap(), view.grid.clone().upcast::<gtk4::Widget>());
+        assert!(!popup.is_visible(), "layout configuration starts collapsed");
+        assert!(view.is_single());
+        assert_eq!(view.tiles.borrow().len(), 1);
         let mut buttons = Vec::new();
         let mut child = group.first_child();
         while let Some(widget) = child {
@@ -892,14 +1451,7 @@ mod tests {
         let unchanged = view.tiles.borrow()[1].clone();
         view.name.set_text("Garden");
         view.save_preset();
-        let clear = view.tiles.borrow()[0]
-            .root
-            .first_child()
-            .unwrap()
-            .last_child()
-            .unwrap()
-            .downcast::<gtk4::Button>()
-            .unwrap();
+        let clear = view.tiles.borrow()[0].clear.clone();
         clear.emit_clicked();
         assert_eq!(
             reports.borrow().last().unwrap(),
@@ -912,75 +1464,70 @@ mod tests {
             view.selected_preset().unwrap().slots[0],
             Some(camera.clone())
         );
-        let preset_bar = view.root.first_child().unwrap().next_sibling().unwrap();
-        let load = preset_bar
-            .first_child()
-            .unwrap()
-            .next_sibling()
-            .unwrap()
-            .downcast::<gtk4::Button>()
-            .unwrap();
+        let load = controls.child_at_index(3).unwrap().child().unwrap()
+            .downcast::<gtk4::Button>().unwrap();
         load.emit_clicked();
         assert_eq!(view.config.borrow().slots[2][0], Some(camera));
         let restored = Config::load();
         assert_eq!(restored.selected, 2);
         assert_eq!(restored.slots, view.config.borrow().slots);
-        for layout in [1, 2] {
+        for layout in 0..4 {
             select(layout);
-            let large_camera = Camera {
-                key: "abcdef".into(),
-                channel: 1,
-            };
-            let small_camera = Camera {
-                key: "abcdef".into(),
-                channel: 2,
-            };
-            view.assign(0, Some(large_camera.clone()));
-            view.assign(3, Some(small_camera.clone()));
-            let large = view.tiles.borrow()[0].clone();
-            let small = view.tiles.borrow()[3].clone();
-            let untouched = view.tiles.borrow()[1].clone();
-            let generations = (large.generation.get(), small.generation.get());
-            // Exercise the title click handler, including its changing index.
-            let controllers = small.title.observe_controllers();
+            let first_camera = Camera { key: "abcdef".into(), channel: 1 };
+            let other_camera = Camera { key: "abcdef".into(), channel: 2 };
+            view.assign(0, Some(first_camera));
+            view.assign(3, Some(other_camera));
+            let first = view.tiles.borrow()[0].clone();
+            let other = view.tiles.borrow()[3].clone();
+            assert!(first.selected.get(), "new layouts select the top-left tile");
+            assert!(first.root.has_css_class("active-tile"));
+            assert!(!other.selected.get());
+            let first_audio = Arc::new(AudioOutput::new(0.0));
+            let other_audio = Arc::new(AudioOutput::new(0.0));
+            first.audio.replace(Some(first_audio.clone()));
+            other.audio.replace(Some(other_audio.clone()));
+            view.active.set(true);
+            view.set_volume(0.65);
+            assert_eq!(first_audio.volume(), 0.65);
+            assert_eq!(other_audio.volume(), 0.0);
+            let slots = view.config.borrow().slots[layout].clone();
+            let profiles = (first.profile.get(), other.profile.get());
+            let generations = (first.generation.get(), other.generation.get());
+            let controllers = other.title.observe_controllers();
             let click = (0..controllers.n_items())
                 .filter_map(|i| controllers.item(i))
-                .find_map(|c| c.downcast::<gtk4::GestureClick>().ok())
-                .unwrap();
+                .find_map(|c| c.downcast::<gtk4::GestureClick>().ok()).unwrap();
             click.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
-            assert!(Rc::ptr_eq(&small, &view.tiles.borrow()[0]));
-            assert!(Rc::ptr_eq(&large, &view.tiles.borrow()[3]));
-            assert!(Rc::ptr_eq(&untouched, &view.tiles.borrow()[1]));
-            assert_eq!(
-                (large.generation.get(), small.generation.get()),
-                generations
-            );
-            assert_eq!(Config::load().slots[layout as usize][0], Some(small_camera));
-            assert_eq!(
-                view.config.borrow().slots[layout as usize][3],
-                Some(large_camera)
-            );
-            click.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
-            assert!(
-                Rc::ptr_eq(&small, &view.tiles.borrow()[0]),
-                "large tile click is a no-op"
-            );
-            // Clear follows the moved widget, rather than its original slot.
-            large
-                .root
-                .first_child()
-                .unwrap()
-                .last_child()
-                .unwrap()
-                .downcast::<gtk4::Button>()
-                .unwrap()
-                .emit_clicked();
-            assert!(view.config.borrow().slots[layout as usize][3].is_none());
-            view.promote(3);
-            assert!(
-                Rc::ptr_eq(&small, &view.tiles.borrow()[0]),
-                "empty tile cannot promote"
-            );
+            assert!(Rc::ptr_eq(&first, &view.tiles.borrow()[0]));
+            assert!(Rc::ptr_eq(&other, &view.tiles.borrow()[3]));
+            assert_eq!(view.config.borrow().slots[layout], slots, "clicks do not swap cameras");
+            assert_eq!((first.profile.get(), other.profile.get()), profiles);
+            assert_eq!((first.generation.get(), other.generation.get()), generations);
+            assert!(!first.root.has_css_class("active-tile"));
+            assert!(other.root.has_css_class("active-tile"));
+            assert_eq!(first_audio.volume(), 0.0);
+            assert_eq!(other_audio.volume(), 0.65);
+            view.set_volume(0.25);
+            assert_eq!(first_audio.volume(), 0.0);
+            assert_eq!(other_audio.volume(), 0.25);
+            view.swap_tiles(0, 3);
+            assert!(Rc::ptr_eq(&other, &view.tiles.borrow()[0]));
+            assert!(other.selected.get(), "selection follows the dragged camera");
+            assert!(other.root.has_css_class("active-tile"));
+            assert_eq!(other_audio.volume(), 0.25);
+            view.select_tile(1); // Empty tiles select too, and are silent.
+            assert_eq!(other_audio.volume(), 0.0);
+            view.select_tile(0);
+            assert_eq!(other_audio.volume(), 0.25);
+            other.attempted.set(true);
+            view.toggle_selected();
+            assert!(other.stopped.get());
+            assert!(!other.attempted.get());
+            view.refresh();
+            assert!(other.stopped.get(), "catalog updates do not restart a stopped tile");
+            view.set_active(false);
+            assert_eq!(first_audio.volume(), 0.0);
+            assert_eq!(other_audio.volume(), 0.0);
         }
         select(0);
         assert!(view.selected_preset().is_none());
@@ -992,10 +1539,10 @@ mod tests {
                 channel: 3,
             }),
         );
-        view.promote(1);
+        view.select_tile(1);
         assert!(
             Rc::ptr_eq(&first, &view.tiles.borrow()[0]),
-            "equal tiles do not promote"
+            "selection does not move equal tiles"
         );
         view.assign(1, None);
         select(3);
@@ -1006,7 +1553,7 @@ mod tests {
         };
         view.assign(8, Some(camera.clone()));
         let first = view.tiles.borrow()[0].clone();
-        view.promote(8);
+        view.select_tile(8);
         assert!(Rc::ptr_eq(&first, &view.tiles.borrow()[0]));
         view.name.set_text("Nine cameras");
         view.save_preset();
@@ -1016,6 +1563,55 @@ mod tests {
         let restored = Config::load();
         assert_eq!(restored.selected, 3);
         assert_eq!(restored.slots[3], view.config.borrow().slots[3]);
+        for layout in 0..4 {
+            select(layout);
+            let a = Camera { key: "abcdef".into(), channel: 1 };
+            let b = Camera { key: "abcdef".into(), channel: 2 };
+            view.assign(0, Some(a.clone()));
+            view.assign(1, Some(b.clone()));
+            let left = view.tiles.borrow()[0].clone();
+            let right = view.tiles.borrow()[1].clone();
+            assert_eq!(left.profile.get(), default_profile(layout, 0));
+            assert_eq!(right.profile.get(), reoling::StreamProfile::Sub);
+            left.hover(true);
+            assert_eq!(left.controls.opacity(), 1.0);
+            if left.profile.get() != reoling::StreamProfile::Main { left.quality.emit_clicked(); }
+            assert_eq!(left.profile.get(), reoling::StreamProfile::Main);
+            assert_eq!(left.quality.label().as_deref(), Some("Main"));
+            let generations = (left.generation.get(), right.generation.get());
+            assert!(view.drop_tile(&format!("reoling-tile:{}", left.id), 1));
+            assert!(Rc::ptr_eq(&left, &view.tiles.borrow()[1]));
+            assert!(Rc::ptr_eq(&right, &view.tiles.borrow()[0]));
+            assert_eq!(right.profile.get(), default_profile(layout, 0));
+            assert_eq!(right.quality.label().as_deref(), Some(if matches!(layout, 1 | 2) { "Main" } else { "Sub" }));
+            let moved_profile = if matches!(layout, 1 | 2) {
+                reoling::StreamProfile::Sub
+            } else {
+                reoling::StreamProfile::Main
+            };
+            assert_eq!(left.profile.get(), moved_profile);
+            assert_eq!(left.quality.label().as_deref(), Some(if matches!(layout, 1 | 2) { "Sub" } else { "Main" }));
+            assert_eq!((left.generation.get(), right.generation.get()), generations);
+            assert_eq!(Config::load().slots[layout][0], Some(b));
+            assert_eq!(Config::load().slots[layout][1], Some(a));
+            assert_eq!(left.controls.opacity(), 0.0);
+            left.hover(true);
+            left.quality.emit_clicked();
+            let toggled_profile = if matches!(layout, 1 | 2) {
+                reoling::StreamProfile::Main
+            } else {
+                reoling::StreamProfile::Sub
+            };
+            assert_eq!(left.profile.get(), toggled_profile);
+            assert_eq!(left.quality.label().as_deref(), Some(if matches!(layout, 1 | 2) { "Main" } else { "Sub" }));
+            // A tile's stable id keeps working after a previous swap.
+            assert!(view.drop_tile(&format!("reoling-tile:{}", left.id), 2));
+            assert!(Rc::ptr_eq(&left, &view.tiles.borrow()[2]));
+            assert!(view.config.borrow().slots[layout][1].is_none());
+            assert!(!view.drop_tile("reoling-tile:invalid", 0));
+            left.clear.emit_clicked();
+            assert!(view.config.borrow().slots[layout][2].is_none());
+        }
         assert_eq!(restored.slots[3].len(), 9);
         view.assign(8, None);
         view.set_active(true);
@@ -1024,7 +1620,7 @@ mod tests {
     }
     #[test]
     fn layouts_cover_every_cell_without_overlap() {
-        for (layout, n, count) in [(0, 2, 4), (1, 3, 6), (2, 4, 8), (3, 3, 9)] {
+        for (layout, n, count) in [(0, 2, 4), (1, 3, 6), (2, 4, 8), (3, 3, 9), (4, 1, 1)] {
             let rects = cells(layout);
             assert_eq!(rects.len(), count);
             let mut seen = std::collections::HashSet::new();

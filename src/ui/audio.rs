@@ -27,6 +27,11 @@ impl AudioOutput {
         Self { running: Mutex::new(None), volume: Mutex::new(volume), unavailable: Mutex::new(false) }
     }
 
+    #[cfg(test)]
+    pub fn volume(&self) -> f64 {
+        *self.volume.lock().expect("volume mutex poisoned")
+    }
+
     fn build(volume: f64) -> Result<Running, String> {
         let make = |name: &str| {
             gstreamer::ElementFactory::make(name)
@@ -106,6 +111,10 @@ impl AudioOutput {
             });
         }
     }
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) { self.reset(); }
 }
 
 /// The microphone, as ADPCM blocks for the camera (see `reoling::talk`).

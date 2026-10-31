@@ -615,6 +615,27 @@ impl VideoView {
         self.sink.borrow().clone()
     }
 
+    /// A decoded frame has reached the paintable, not merely the decoder.
+    pub fn has_picture(&self) -> bool {
+        use gtk4::prelude::*;
+        let Some(paintable) = self.picture.paintable() else { return false };
+        let (width, height) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+        if width <= 0 || height <= 0 { return false; }
+        let snapshot = gtk4::Snapshot::new();
+        paintable.snapshot(snapshot.upcast_ref::<gtk4::gdk::Snapshot>(), f64::from(width), f64::from(height));
+        snapshot.to_node().is_some()
+    }
+
+    /// Install a warmed live pipeline without clearing the visible picture.
+    /// The receiving widget retains its input controllers, zoom and pan.
+    pub fn take_picture_from(&self, staged: &Self) {
+        let replacement = staged.sink.borrow_mut().take();
+        let old = self.sink.replace(replacement);
+        self.picture.set_paintable(staged.picture.paintable().as_ref());
+        staged.picture.set_paintable(None::<&gtk4::gdk::Paintable>);
+        if let Some(old) = old { old.stop_recording(); tear_down(old); }
+    }
+
     /// The picture on screen right now, as a texture.
     pub fn snapshot(&self) -> Option<gtk4::gdk::Texture> {
         use gtk4::prelude::*;
@@ -681,6 +702,10 @@ impl VideoSink {
     }
 
     /// Ends the recording, if one is running. Returns whether one was.
+    pub fn is_recording(&self) -> bool {
+        self.recorder.lock().expect("recorder mutex poisoned").is_some()
+    }
+
     pub fn stop_recording(&self) -> bool {
         let recorder = self.recorder.lock().expect("recorder mutex poisoned").take();
         let was = recorder.is_some();
