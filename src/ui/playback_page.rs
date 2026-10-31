@@ -1822,6 +1822,7 @@ fn timeline_events(events: &[RecordedEvent], filter: EventFilter, day: CivilTime
             start: seconds_of_day(timeline_of(e.start), day),
             end: seconds_of_day(timeline_of(e.end), day),
             label: event_label(&e.kinds),
+            kinds: e.kinds.clone(),
         })
         .collect()
 }
@@ -2116,7 +2117,7 @@ mod tests {
         let day = CivilTime::start_of_day(2026, 10, 19);
         let all = timeline_events(&events(), EventFilter::All, day);
         assert_eq!(all.len(), 4);
-        assert_eq!(all[0], TimelineEvent { start: 7_881.0, end: 7_915.0, label: "Animal, Person".to_string() });
+        assert_eq!(all[0], TimelineEvent { start: 7_881.0, end: 7_915.0, label: "Animal, Person".to_string(), kinds: vec!["dog_cat".into(), "people".into()] });
         assert_eq!((all[1].start, all[1].end, all[1].label.as_str()), (7_881.0, 7_909.0, "Motion"));
         let animals = timeline_events(&events(), EventFilter::Animal, day);
         assert_eq!(animals.iter().map(|e| e.start).collect::<Vec<_>>(), vec![7_881.0, 40_047.0]);

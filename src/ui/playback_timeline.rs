@@ -43,7 +43,10 @@ const KEY_SEEK_LONG: f64 = 60.0;
 const PAN_PER_NOTCH: f64 = 0.1;
 /// Where a followed cursor lands after paging, as a share of the window.
 const FOLLOW_LEAD: f64 = 0.1;
-const HEIGHT: i32 = 56;
+const HEIGHT: i32 = 112;
+const BADGE_SPACE: f64 = 56.0;
+const BADGE_SIZE: f64 = 36.0;
+const BADGE_PITCH: f64 = 42.0;
 /// The event band takes this share of the recording band's height, from
 /// its top.
 const EVENT_BAND_SHARE: f64 = 0.45;
@@ -57,6 +60,71 @@ pub struct TimelineEvent {
     pub start: f64,
     pub end: f64,
     pub label: String,
+    pub kinds: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Badge {
+    x: f64,
+    events: Vec<usize>,
+}
+
+/// Pack in time order, then shift back from the right edge. Only group
+/// events when the row cannot physically fit all of them. Every event
+/// remains reachable through the grouped badge's chooser.
+fn badges(events: &[TimelineEvent], view: View, width: f64) -> Vec<Badge> {
+    if width < BADGE_SIZE + 4.0 { return Vec::new(); }
+    let visible: Vec<_> = events.iter().enumerate()
+        .filter(|(_, e)| e.end > view.start && e.start < view.end()).map(|(i, _)| i).collect();
+    let capacity = ((width - 4.0 + BADGE_PITCH - BADGE_SIZE) / BADGE_PITCH).floor() as usize;
+    let group_size = visible.len().div_ceil(capacity.max(1)).max(1);
+    let mut result = Vec::new();
+    let mut next = 2.0;
+    for group in visible.chunks(group_size) {
+        let anchor = time_to_x(view, width, events[group[0]].start).clamp(0.0, width);
+        let x = (anchor - BADGE_SIZE / 2.0).max(next);
+        result.push(Badge { x, events: group.to_vec() });
+        next = x + BADGE_PITCH;
+    }
+    let mut right = width - BADGE_SIZE - 2.0;
+    for badge in result.iter_mut().rev() {
+        badge.x = badge.x.min(right);
+        right = badge.x - BADGE_PITCH;
+    }
+    result
+}
+
+fn badge_at(events: &[TimelineEvent], view: View, width: f64, x: f64, y: f64) -> Option<Badge> {
+    if !(4.0..4.0 + BADGE_SIZE).contains(&y) { return None; }
+    badges(events, view, width).into_iter().find(|b| x >= b.x && x < b.x + BADGE_SIZE)
+}
+
+/// Event clicks stay inside the selected day. The playback driver resolves
+/// missing footage to the next available recording as for any other seek.
+fn event_lead_in(start: f64) -> f64 { (start - 5.0).max(0.0) }
+
+/// Hit testing uses the same pixel geometry as the event band. At a day
+/// scale even a one-second event must remain clickable. Prefer the nearest
+/// start marker, then the most recently started event containing the click.
+fn event_at(events: &[TimelineEvent], view: View, width: f64, height: f64, x: f64, y: f64) -> Option<&TimelineEvent> {
+    if let Some(badge) = badge_at(events, view, width, x, y) {
+        return (badge.events.len() == 1).then(|| &events[badge.events[0]]);
+    }
+    let top = BADGE_SPACE + ((height - BADGE_SPACE) * 0.45).round();
+    let band_height = ((height - 4.0 - top).max(1.0) * EVENT_BAND_SHARE).round().max(2.0);
+    if width <= 0.0 || x < 0.0 || x > width || y < top || y >= top + band_height { return None; }
+    let marker = events.iter().filter(|e| e.start >= view.start && e.start < view.end())
+        .map(|e| (e, (time_to_x(view, width, e.start) - x).abs()))
+        .filter(|(_, distance)| *distance <= 3.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((event, _)) = marker { return Some(event); }
+    let at = x_to_time(view, width, x);
+    events.iter().rev().find(|e| e.start <= at && at < e.end)
+}
+
+fn click_target(events: &[TimelineEvent], view: View, width: f64, height: f64, x: f64, y: f64) -> f64 {
+    event_at(events, view, width, height, x, y)
+        .map_or_else(|| x_to_time(view, width, x), |e| event_lead_in(e.start))
 }
 
 /// The visible window, in seconds of the day.
@@ -243,6 +311,7 @@ fn wheel_factor(dy: f64) -> f64 {
 struct Drag {
     /// Where it started.
     x: f64,
+    y: f64,
     /// The view when it started: the drag's offsets add up from there.
     view: View,
     /// It moved far enough to be a pan, not a click.
@@ -250,6 +319,7 @@ struct Drag {
 }
 
 struct State {
+    revision: u64,
     /// The selected day (year, month, day), if any.
     day: Option<(u16, u8, u8)>,
     /// The day's spans, sorted, overlaps kept (for lookups).
@@ -277,6 +347,7 @@ struct State {
 impl State {
     fn new() -> Self {
         State {
+            revision: 0,
             day: None,
             spans: Vec::new(),
             merged: Vec::new(),
@@ -329,12 +400,12 @@ impl PlaybackTimeline {
         let drag = GestureDrag::new();
         drag.set_button(1);
         let weak = Rc::downgrade(&this);
-        drag.connect_drag_begin(move |_, x, _| {
+        drag.connect_drag_begin(move |_, x, y| {
             if let Some(t) = weak.upgrade() {
                 t.area.grab_focus();
                 let mut state = t.state.borrow_mut();
                 let view = state.view;
-                state.drag = Some(Drag { x, view, panning: false });
+                state.drag = Some(Drag { x, y, view, panning: false });
             }
         });
         let weak = Rc::downgrade(&this);
@@ -349,8 +420,7 @@ impl PlaybackTimeline {
                 t.drag_to(dx);
                 let drag = t.state.borrow_mut().drag.take();
                 if let Some(drag) = drag.filter(|d| !d.panning) {
-                    let at = x_to_time(drag.view, t.width(), drag.x);
-                    t.request_seek(at);
+                    t.clicked(drag.view, drag.x, drag.y);
                 }
             }
         });
@@ -417,13 +487,13 @@ impl PlaybackTimeline {
         this.area.add_controller(focus);
 
         let weak = Rc::downgrade(&this);
-        this.area.connect_query_tooltip(move |_, x, _, keyboard, tooltip| {
+        this.area.connect_query_tooltip(move |_, x, y, keyboard, tooltip| {
             let Some(t) = weak.upgrade() else { return false };
             if keyboard {
                 tooltip.set_text(Some(&t.keyboard_tooltip_text()));
                 return true;
             }
-            match t.tooltip_text(f64::from(x)) {
+            match t.tooltip_text(f64::from(x), f64::from(y)) {
                 Some(text) => {
                     tooltip.set_text(Some(&text));
                     true
@@ -446,6 +516,7 @@ impl PlaybackTimeline {
         {
             let mut state = self.state.borrow_mut();
             state.day = day;
+            state.revision = state.revision.wrapping_add(1);
             state.spans.clear();
             state.merged.clear();
             state.events.clear();
@@ -488,6 +559,7 @@ impl PlaybackTimeline {
             let spans: Vec<(f64, f64)> = events.iter().map(|e| (e.start, e.end)).collect();
             state.events_merged = merge_spans(&spans);
             state.events = events;
+            state.revision = state.revision.wrapping_add(1);
         }
         self.area.queue_draw();
     }
@@ -547,6 +619,49 @@ impl PlaybackTimeline {
 impl PlaybackTimeline {
     fn width(&self) -> f64 {
         f64::from(self.area.width())
+    }
+
+    fn clicked(self: &Rc<Self>, view: View, x: f64, y: f64) {
+        let state = self.state.borrow();
+        if let Some(badge) = badge_at(&state.events, view, self.width(), x, y) {
+            let events: Vec<_> = badge.events.iter().map(|i| state.events[*i].clone()).collect();
+            drop(state);
+            if events.len() == 1 { self.request_seek(event_lead_in(events[0].start)); }
+            else { self.choose_event(badge.x, &events); }
+            return;
+        }
+        // Empty space between badges is not a recording seek target.
+        if y < BADGE_SPACE { return; }
+        let at = click_target(&state.events, view, self.width(), f64::from(self.area.height()), x, y);
+        drop(state);
+        self.request_seek(at);
+    }
+
+    fn choose_event(self: &Rc<Self>, x: f64, events: &[TimelineEvent]) {
+        let revision = self.state.borrow().revision;
+        let popover = gtk4::Popover::new();
+        popover.set_parent(&self.area);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, 4, BADGE_SIZE as i32, BADGE_SIZE as i32)));
+        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        for event in events {
+            let button = gtk4::Button::with_label(&format!("{}  {}", format_clock(event.start), event.label));
+            button.set_tooltip_text(Some("Play with a 5-second lead-in"));
+            let weak = Rc::downgrade(self);
+            let pop = popover.downgrade();
+            let at = event_lead_in(event.start);
+            button.connect_clicked(move |_| {
+                if let Some(p) = pop.upgrade() { p.popdown(); }
+                if let Some(t) = weak.upgrade() {
+                    if t.state.borrow().revision == revision { t.request_seek(at); }
+                }
+            });
+            list.append(&button);
+        }
+        let scroller = gtk4::ScrolledWindow::builder().child(&list).max_content_height(280)
+            .propagate_natural_height(true).hscrollbar_policy(gtk4::PolicyType::Never).build();
+        popover.set_child(Some(&scroller));
+        popover.connect_closed(|p| p.unparent());
+        popover.popup();
     }
 
     /// Tells the caller, with no borrow held: it will move the cursor.
@@ -666,16 +781,29 @@ impl PlaybackTimeline {
 
     /// The time under the pointer, the events there, and in a gap where a
     /// click would play from.
-    fn tooltip_text(&self, x: f64) -> Option<String> {
+    fn tooltip_text(&self, x: f64, y: f64) -> Option<String> {
         let state = self.state.borrow();
         if state.day.is_none() {
             return None;
         }
-        let at = x_to_time(state.view, self.width(), x);
+        if let Some(badge) = badge_at(&state.events, state.view, self.width(), x, y) {
+            if badge.events.len() > 1 {
+                return Some(format!("{} events · click to choose\n{} – {}", badge.events.len(),
+                    format_clock(state.events[badge.events[0]].start),
+                    format_clock(state.events[*badge.events.last().unwrap()].start)));
+            }
+        }
+        let at = event_at(&state.events, state.view, self.width(), f64::from(self.area.height()), x, y)
+            .map_or_else(|| x_to_time(state.view, self.width(), x), |e| e.start);
         let mut text = format_clock(at);
-        let labels = labels_at(&state.events, at);
+        let event = event_at(&state.events, state.view, self.width(), f64::from(self.area.height()), x, y);
+        let labels = event.map_or_else(|| labels_at(&state.events, at), |e| vec![e.label.as_str()]);
         if !labels.is_empty() {
             text = format!("{text}\n{}", labels.join(", "));
+        }
+        let at = event.map_or(at, |e| event_lead_in(e.start));
+        if event.is_some() {
+            text.push_str(&format!("\nPlay from {} · 5-second lead-in", format_clock(at)));
         }
         if state.spans.is_empty() {
             return Some(text);
@@ -710,6 +838,11 @@ impl PlaybackTimeline {
         if state.day.is_none() {
             return if focused { focus_outline(cr, width, height, accent) } else { Ok(()) };
         }
+
+        cr.save()?;
+        cr.translate(0.0, BADGE_SPACE);
+        let track_height = height - BADGE_SPACE;
+        let height = track_height;
 
         // Ticks and their labels.
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
@@ -811,9 +944,52 @@ impl PlaybackTimeline {
             cr.close_path();
             cr.fill()?;
         }
-        if focused {
-            focus_outline(cr, width, height, accent)?;
+        cr.restore()?;
+        let track_top = BADGE_SPACE + (track_height * 0.45).round();
+        for badge in badges(&state.events, view, width) {
+            let center = badge.x + BADGE_SIZE / 2.0;
+            cr.set_source_rgba(accent.0, accent.1, accent.2, 0.8);
+            cr.set_line_width(1.5);
+            // A crowded group needs only its first/last anchors, rather
+            // than a fan of hundreds of connector lines.
+            for i in badge.events.iter().take(1).chain(badge.events.iter().skip(1).rev().take(1)) {
+                let anchor = time_to_x(view, width, state.events[*i].start).clamp(0.0, width);
+                cr.move_to(center, 4.0 + BADGE_SIZE);
+                cr.line_to(center, BADGE_SPACE - 10.0);
+                cr.line_to(anchor, track_top - 3.0);
+                cr.line_to(anchor, track_top + 5.0);
+            }
+            cr.stroke()?;
+            rounded_rectangle(cr, badge.x, 4.0, BADGE_SIZE, BADGE_SIZE, 5.0);
+            cr.set_source_rgba(accent.0, accent.1, accent.2, 0.2);
+            cr.fill_preserve()?;
+            cr.set_source_rgb(accent.0, accent.1, accent.2);
+            cr.stroke()?;
+            let event = &state.events[badge.events[0]];
+            let kinds: Vec<_> = event.kinds.iter().take(2).collect();
+            let size = if kinds.len() > 1 { 14.0 } else { 22.0 };
+            let total = size * kinds.len().max(1) as f64;
+            for (index, kind) in kinds.iter().map(|s| s.as_str()).chain(if kinds.is_empty() { Some("") } else { None }).enumerate() {
+                cr.save()?;
+                cr.translate(center - total / 2.0 + index as f64 * size, 4.0 + (BADGE_SIZE - size) / 2.0);
+                cr.scale(size / 24.0, size / 24.0);
+                cr.set_source_rgb(r, g, b);
+                super::detections::draw_event(cr, kind);
+                cr.restore()?;
+            }
+            if badge.events.len() > 1 || event.kinds.len() > 2 {
+                let label = if badge.events.len() > 1 { badge.events.len().to_string() } else { "+".into() };
+                cr.set_font_size(10.0);
+                let w = cr.text_extents(&label)?.x_advance() + 4.0;
+                cr.rectangle(badge.x + BADGE_SIZE - w, 2.0, w, 12.0);
+                cr.set_source_rgb(accent.0, accent.1, accent.2);
+                cr.fill()?;
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.move_to(badge.x + BADGE_SIZE - w + 2.0, 12.0);
+                cr.show_text(&label)?;
+            }
         }
+        if focused { focus_outline(cr, width, track_height + BADGE_SPACE, accent)?; }
         Ok(())
     }
 }
@@ -1089,7 +1265,99 @@ mod tests {
     }
 
     fn event(start: f64, end: f64, label: &str) -> TimelineEvent {
-        TimelineEvent { start, end, label: label.to_string() }
+        TimelineEvent { start, end, label: label.to_string(), kinds: vec!["people".into()] }
+    }
+
+    #[test]
+    fn event_clicks_seek_before_the_start_but_recording_clicks_stay_exact() {
+        let events = sort_events(&[event(100.0, 150.0, "Person"), event(120.0, 140.0, "Animal")]);
+        let view = View { start: 0.0, span: 200.0 };
+        assert_eq!(click_target(&events, view, 200.0, 112.0, 110.0, 84.0), 95.0);
+        assert_eq!(click_target(&events, view, 200.0, 112.0, 130.0, 84.0), 115.0);
+        assert_eq!(click_target(&events, view, 200.0, 112.0, 130.0, 104.0), 130.0);
+        assert_eq!(click_target(&events, view, 200.0, 112.0, 170.0, 84.0), 170.0);
+        assert_eq!(click_target(&[], view, 200.0, 112.0, 110.0, 84.0), 110.0);
+    }
+
+    #[test]
+    fn short_events_have_pixel_hit_targets_and_lead_in_stops_at_midnight() {
+        let events = [event(3600.0, 3601.0, "Motion")];
+        let view = View::WHOLE_DAY;
+        let x = time_to_x(view, 1000.0, 3600.0);
+        assert_eq!(click_target(&events, view, 1000.0, 112.0, x + 2.0, 84.0), 3595.0);
+        assert!(event_at(&events, view, 1000.0, 112.0, x + 4.0, 84.0).is_none());
+        assert_eq!(event_lead_in(3.0), 0.0);
+        assert_eq!(event_lead_in(0.0), 0.0);
+    }
+
+    #[test]
+    fn badges_spread_dense_events_and_stay_inside_both_edges() {
+        for start in [0.0, 95.0, 198.0] {
+            let events = sort_events(&[event(start, start + 1.0, "Motion"),
+                event(start + 0.1, start + 1.1, "Person"), event(start + 0.2, start + 1.2, "Animal")]);
+            let view = View { start: 0.0, span: 200.0 };
+            let laid_out = badges(&events, view, 200.0);
+            assert_eq!(laid_out.len(), 3);
+            for (i, badge) in laid_out.iter().enumerate() {
+                assert!(badge.x >= 0.0 && badge.x + BADGE_SIZE <= 200.0);
+                if i > 0 { assert!(badge.x >= laid_out[i - 1].x + BADGE_SIZE + 4.0); }
+                assert_eq!(click_target(&events, view, 200.0, 112.0, badge.x + 18.0, 20.0), event_lead_in(events[i].start));
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_groups_preserve_every_event_without_overlapping_badges() {
+        let events: Vec<_> = (0..100).map(|i| event(i as f64, i as f64 + 1.0, "Motion")).collect();
+        let view = View { start: 0.0, span: 200.0 };
+        let groups = badges(&events, view, 200.0);
+        assert!(groups.len() <= 4);
+        assert_eq!(groups.iter().flat_map(|b| b.events.iter().copied()).collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
+        for pair in groups.windows(2) { assert!(pair[0].x + BADGE_SIZE < pair[1].x); }
+        assert!(badges(&events, view, 20.0).is_empty());
+        // An event already running when the view starts still has a badge.
+        assert_eq!(badges(&[event(90.0, 110.0, "Person")], View { start: 100.0, span: 200.0 }, 200.0).len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn raised_badges_render_and_click_their_own_event() {
+        gtk4::init().unwrap();
+        let timeline = PlaybackTimeline::new();
+        timeline.set_day(Some((2026, 10, 28)));
+        let events: Vec<_> = [(100.0, "md"), (101.0, "people"), (102.0, "dog_cat"), (215.0, "vehicle"), (265.0, "cry")]
+            .into_iter().map(|(start, kind)| TimelineEvent { start, end: start + 3.0, label: kind.into(), kinds: vec![kind.into()] }).collect();
+        timeline.set_events(&events);
+        {
+            let mut state = timeline.state.borrow_mut();
+            state.view = View { start: 0.0, span: 300.0 };
+            state.spans = vec![(0.0, 300.0)];
+            state.merged = state.spans.clone();
+        }
+        let bounds = gtk4::graphene::Rect::new(0.0, 0.0, 800.0, HEIGHT as f32);
+        let snapshot = gtk4::Snapshot::new();
+        let cr = snapshot.append_cairo(&bounds);
+        cr.set_source_rgb(0.16, 0.16, 0.16);
+        cr.paint().unwrap();
+        timeline.draw(timeline.widget(), &cr, 800.0, f64::from(HEIGHT)).unwrap();
+        drop(cr);
+        let node = snapshot.to_node().unwrap();
+        let renderer = gtk4::gsk::CairoRenderer::new();
+        renderer.realize(None::<&gdk::Surface>).unwrap();
+        let texture = renderer.render_texture(&node, Some(&bounds));
+        if let Ok(path) = std::env::var("REOLING_TEST_SNAPSHOT") { texture.save_to_png(path).unwrap(); }
+        renderer.unrealize();
+        let result = Rc::new(RefCell::new(None));
+        let received = Rc::clone(&result);
+        timeline.connect_seek_requested(move |at| *received.borrow_mut() = Some(at));
+        // Click dispatch uses the allocated widget width, so allocate the
+        // same width as the renderer without opening a camera connection.
+        timeline.area.allocate(800, HEIGHT, -1, None);
+        let view = timeline.state.borrow().view;
+        for badge in badges(&events, view, 800.0) {
+            timeline.clicked(view, badge.x + 18.0, 20.0);
+            assert_eq!(*result.borrow(), Some(events[badge.events[0]].start - 5.0));
+        }
     }
 
     #[test]
