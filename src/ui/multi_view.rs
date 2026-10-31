@@ -1052,14 +1052,12 @@ impl MultiView {
                 self.tiles.borrow_mut().push(tile);
                 continue;
             }
-            let root = GtkBox::new(Orientation::Vertical, 2);
+            let root = GtkBox::new(Orientation::Vertical, 0);
             root.add_css_class("multi-view-tile");
             root.set_hexpand(true);
             root.set_vexpand(true);
-            let header = GtkBox::new(Orientation::Horizontal, 2);
+            // Keep the camera name for the drag preview, without a visible header.
             let title = gtk4::Label::new(Some(&format!("Tile {}", index + 1)));
-            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            title.set_hexpand(true);
             let clear = gtk4::Button::with_label("×");
             clear.set_tooltip_text(Some("Clear tile"));
             let controls = GtkBox::new(Orientation::Horizontal, 2);
@@ -1068,15 +1066,20 @@ impl MultiView {
             quality.set_sensitive(slots[index].is_some());
             controls.append(&quality);
             controls.append(&clear);
-            header.append(&title);
-            header.append(&controls);
-            root.append(&header);
+            controls.add_css_class("osd");
+            controls.set_halign(gtk4::Align::End);
+            controls.set_valign(gtk4::Align::Start);
+            controls.set_margin_top(6);
+            controls.set_margin_end(6);
             let video = Rc::new(VideoView::new());
             video.widget().set_keep_aspect_ratio(!self.stretch.get());
             video.widget().set_hexpand(true);
             video.widget().set_vexpand(true);
             let overlay = gtk4::Overlay::new();
+            overlay.set_hexpand(true);
+            overlay.set_vexpand(true);
             overlay.set_child(Some(video.widget()));
+            overlay.add_overlay(&controls);
             let status = gtk4::Label::new(Some(if slots[index].is_some() {
                 "Waiting…"
             } else {
@@ -1140,35 +1143,31 @@ impl MultiView {
                     m.assign(tile.index.get(), None);
                 }
             });
-            for target in [
-                tile.video.widget().clone().upcast::<gtk4::Widget>(),
-                tile.title.clone().upcast::<gtk4::Widget>(),
-            ] {
-                let click = gtk4::GestureClick::new();
-                click.set_button(1);
-                let weak = Rc::downgrade(self);
-                let weak_tile = Rc::downgrade(&tile);
-                // A pan claims the sequence, cancelling this click. The
-                // controls have their own handlers and do not select a tile.
-                click.connect_released(move |_, presses, _, _| {
-                    if presses == 1 {
-                        if let (Some(m), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) {
-                            m.select_tile(tile.index.get());
-                        }
+            let target = tile.video.widget();
+            let click = gtk4::GestureClick::new();
+            click.set_button(1);
+            let weak = Rc::downgrade(self);
+            let weak_tile = Rc::downgrade(&tile);
+            // A pan claims the sequence, cancelling this click. The
+            // controls have their own handlers and do not select a tile.
+            click.connect_released(move |_, presses, _, _| {
+                if presses == 1 {
+                    if let (Some(m), Some(tile)) = (weak.upgrade(), weak_tile.upgrade()) {
+                        m.select_tile(tile.index.get());
                     }
-                });
-                target.add_controller(click);
-                let source = gtk4::DragSource::new();
-                source.set_actions(gdk::DragAction::MOVE);
-                let weak_tile = Rc::downgrade(&tile);
-                source.connect_prepare(move |_, _, _| {
-                    let tile = weak_tile.upgrade()?;
-                    tile.assigned.borrow().as_ref()?;
-                    Some(gdk::ContentProvider::for_value(&format!("reoling-tile:{}", tile.id).to_value()))
-                });
-                drag_label(&source, &tile.title);
-                target.add_controller(source);
-            }
+                }
+            });
+            target.add_controller(click);
+            let source = gtk4::DragSource::new();
+            source.set_actions(gdk::DragAction::MOVE);
+            let weak_tile = Rc::downgrade(&tile);
+            source.connect_prepare(move |_, _, _| {
+                let tile = weak_tile.upgrade()?;
+                tile.assigned.borrow().as_ref()?;
+                Some(gdk::ContentProvider::for_value(&format!("reoling-tile:{}", tile.id).to_value()))
+            });
+            drag_label(&source, &tile.title);
+            target.add_controller(source);
             let drop = gtk4::DropTarget::new(String::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
             let weak = Rc::downgrade(self);
             let weak_tile = Rc::downgrade(&tile);
@@ -1493,7 +1492,7 @@ mod tests {
             let slots = view.config.borrow().slots[layout].clone();
             let profiles = (first.profile.get(), other.profile.get());
             let generations = (first.generation.get(), other.generation.get());
-            let controllers = other.title.observe_controllers();
+            let controllers = other.video.widget().observe_controllers();
             let click = (0..controllers.n_items())
                 .filter_map(|i| controllers.item(i))
                 .find_map(|c| c.downcast::<gtk4::GestureClick>().ok()).unwrap();

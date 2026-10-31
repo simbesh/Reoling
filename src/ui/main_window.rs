@@ -2453,8 +2453,8 @@ mod tests {
         main.multi_view.assign_selected(first.clone());
         let grid = main.multi_view.root.first_child().unwrap().downcast::<gtk4::Grid>().unwrap();
         let select = |column| {
-            let title = grid.child_at(column, 0).unwrap().first_child().unwrap().first_child().unwrap();
-            let controllers = title.observe_controllers();
+            let overlay = grid.child_at(column, 0).unwrap().first_child().unwrap().downcast::<gtk4::Overlay>().unwrap();
+            let controllers = overlay.child().unwrap().observe_controllers();
             let click = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
                 .find_map(|c| c.downcast::<gtk4::GestureClick>().ok()).unwrap();
             click.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
@@ -2504,8 +2504,8 @@ mod tests {
         assert!(!restored.is_single());
         assert_eq!(restored.selected_camera(), Some(first));
         let restored_grid = restored.root.first_child().unwrap().downcast::<gtk4::Grid>().unwrap();
-        let title = restored_grid.child_at(1, 0).unwrap().first_child().unwrap().first_child().unwrap();
-        let controllers = title.observe_controllers();
+        let overlay = restored_grid.child_at(1, 0).unwrap().first_child().unwrap().downcast::<gtk4::Overlay>().unwrap();
+        let controllers = overlay.child().unwrap().observe_controllers();
         let click = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
             .find_map(|c| c.downcast::<gtk4::GestureClick>().ok()).unwrap();
         click.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
