@@ -1840,19 +1840,37 @@ fn spans_of(files: &[FileSpan], day: CivilTime) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// The events the filter admits, as the timeline marks them: seconds of
-/// `day`, named by their kinds.
+/// Group detection types that start together into one displayed incident.
+/// Smart detection can trail motion by a second or two. Filtering happens
+/// first so a Person-only view retains the camera's precise person timings.
 fn timeline_events(events: &[RecordedEvent], filter: EventFilter, day: CivilTime) -> Vec<TimelineEvent> {
-    events
-        .iter()
-        .filter(|e| filter.admits(e))
+    const START_TOLERANCE: f64 = 2.0;
+    let mut shown: Vec<_> = events.iter().filter(|e| filter.admits(e))
         .map(|e| TimelineEvent {
             start: seconds_of_day(timeline_of(e.start), day),
             end: seconds_of_day(timeline_of(e.end), day),
             label: event_label(&e.kinds),
             kinds: e.kinds.clone(),
-        })
-        .collect()
+        }).collect();
+    shown.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut grouped: Vec<TimelineEvent> = Vec::new();
+    for event in shown {
+        if let Some(last) = grouped.last_mut().filter(|last| {
+            // Compare against the group's original start, never a rolling
+            // endpoint that could join a series of separate visits.
+            event.start - last.start <= START_TOLERANCE && event.start < last.end
+                && (event.start == last.start || !event.kinds.iter().any(|kind| last.kinds.contains(kind)))
+        }) {
+            last.end = last.end.max(event.end);
+            for kind in event.kinds {
+                if !last.kinds.contains(&kind) { last.kinds.push(kind); }
+            }
+            last.label = event_label(&last.kinds);
+        } else {
+            grouped.push(event);
+        }
+    }
+    grouped
 }
 
 /// "Motion", "Animal, Person": an event's kinds as the user reads them,
@@ -1888,7 +1906,7 @@ fn latest_start(files: &[FileSpan], events: &[RecordedEvent], filter: EventFilte
 /// sorted, each once.
 fn event_starts(events: &[RecordedEvent], filter: EventFilter, day: CivilTime) -> Vec<f64> {
     let mut starts: Vec<f64> =
-        events.iter().filter(|e| filter.admits(e)).map(|e| seconds_of_day(timeline_of(e.start), day)).collect();
+        timeline_events(events, filter, day).iter().map(|e| e.start).collect();
     starts.sort_by(f64::total_cmp);
     starts.dedup();
     starts
@@ -2210,9 +2228,9 @@ mod tests {
     fn events_become_bars_of_the_day_named_by_their_kinds() {
         let day = CivilTime::start_of_day(2026, 10, 19);
         let all = timeline_events(&events(), EventFilter::All, day);
-        assert_eq!(all.len(), 4);
-        assert_eq!(all[0], TimelineEvent { start: 7_881.0, end: 7_915.0, label: "Animal, Person".to_string(), kinds: vec!["dog_cat".into(), "people".into()] });
-        assert_eq!((all[1].start, all[1].end, all[1].label.as_str()), (7_881.0, 7_909.0, "Motion"));
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], TimelineEvent { start: 7_881.0, end: 7_915.0, label: "Animal, Person, Motion".to_string(), kinds: vec!["dog_cat".into(), "people".into(), "md".into()] });
+        assert_eq!((all[1].start, all[1].end, all[1].label.as_str()), (12_000.0, 12_030.0, "Motion"));
         let animals = timeline_events(&events(), EventFilter::Animal, day);
         assert_eq!(animals.iter().map(|e| e.start).collect::<Vec<_>>(), vec![7_881.0, 40_047.0]);
         assert!(timeline_events(&events(), EventFilter::Vehicle, day).is_empty());
@@ -2230,6 +2248,48 @@ mod tests {
         for kind in EVENT_SEARCH_ALARM_TYPES.split(',').map(str::trim).chain(EVENT_SEARCH_ALARM_TYPE_ITEMS) {
             assert_ne!(kind_label(kind), kind, "{kind} would be shown as the device names it");
         }
+    }
+
+    #[test]
+    fn coincident_detection_types_share_a_marker_but_keep_filtered_times() {
+        let day = t(19, 0, 0, 0);
+        // The doorbell reports motion first, then person one second later,
+        // with a different ending. Supply them out of order too.
+        let raw = vec![event(t(19, 7, 4, 28), 12, &["people"]),
+            event(t(19, 7, 4, 27), 11, &["md"]),
+            event(t(19, 7, 5, 25), 16, &["md"]),
+            event(t(19, 7, 5, 26), 18, &["people"])];
+        let grouped = timeline_events(&raw, EventFilter::All, day);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].label, "Motion, Person");
+        assert_eq!(grouped[0].kinds, ["md", "people"]);
+        assert_eq!(grouped[0].end - grouped[0].start, 13.0);
+        assert_eq!(event_starts(&raw, EventFilter::All, day), grouped.iter().map(|e| e.start).collect::<Vec<_>>());
+        let people = timeline_events(&raw, EventFilter::Person, day);
+        assert_eq!(people.len(), 2);
+        assert_eq!(people[0].start, grouped[0].start + 1.0);
+        assert_eq!(people[0].end - people[0].start, 12.0);
+        assert_eq!(people[0].kinds, ["people"]);
+        let motion = timeline_events(&raw, EventFilter::Motion, day);
+        assert_eq!(motion[0].end - motion[0].start, 11.0);
+        assert_eq!(motion[0].kinds, ["md"]);
+    }
+
+    #[test]
+    fn event_grouping_does_not_join_adjacent_or_chained_visits() {
+        let day = t(19, 0, 0, 0);
+        let group = |raw: Vec<RecordedEvent>| timeline_events(&raw, EventFilter::All, day);
+        // Touching endpoints are not overlapping detections.
+        assert_eq!(group(vec![event(day, 1, &["md"]), event(day.add_seconds(1), 1, &["people"])]).len(), 2);
+        // A long motion window must not swallow later people.
+        assert_eq!(group(vec![event(day, 100, &["md"]), event(day.add_seconds(10), 10, &["people"]),
+            event(day.add_seconds(30), 10, &["people"])]).len(), 3);
+        // Two distinct person detections remain distinct even within tolerance.
+        assert_eq!(group(vec![event(day, 20, &["md"]), event(day.add_seconds(1), 1, &["people"]),
+            event(day.add_seconds(2), 1, &["people"])]).len(), 2);
+        // The two-second tolerance is anchored at the original start.
+        assert_eq!(group(vec![event(day, 20, &["md"]), event(day.add_seconds(2), 10, &["people"]),
+            event(day.add_seconds(4), 10, &["vehicle"])]).len(), 2);
     }
 
     #[test]
