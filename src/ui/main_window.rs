@@ -98,6 +98,7 @@ pub struct MainWindow {
     window: ApplicationWindow,
     header: HeaderBar,
     video: Rc<VideoView>,
+    multi_view: Rc<super::multi_view::MultiView>,
     message: Label,
     sidebar: Rc<Sidebar>,
     sidebar_toggle: ToggleButton,
@@ -610,14 +611,29 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             .sync_create()
             .build();
         pages.add_titled(playback.widget(), Some("playback"), "Playback");
+        let catalog_owner = weak.clone();
+        let stream_sidebar = Rc::downgrade(&sidebar);
+        let multi_view = super::multi_view::MultiView::new(Box::new(move || {
+            catalog_owner.upgrade().map(|m| (m.devices.borrow().clone(), m.passwords.borrow().clone())).unwrap_or_default()
+        }), uid_transport, Rc::new(move |id, key, status| {
+            if let Some(sidebar) = stream_sidebar.upgrade() { sidebar.set_stream_status(id, key, status); }
+        }));
+        pages.add_titled(&multi_view.root, Some("multi"), "Multi View");
         let w = weak.clone();
         pages.connect_visible_child_name_notify(move |pages| {
             if let Some(m) = w.upgrade() {
+                let on_multi = pages.visible_child_name().as_deref() == Some("multi");
+                let was_multi = m.multi_view.active.get();
+                if on_multi { m.suspend_live(); }
+                m.multi_view.set_active(on_multi);
                 let on_playback = pages.visible_child_name().as_deref() == Some("playback");
                 if on_playback && !m.playback.is_shown() {
                     m.enter_playback();
                 } else if !on_playback && m.playback.is_shown() {
                     m.leave_playback();
+                } else if was_multi && !on_multi && !on_playback {
+                    let key = m.resume_live.borrow_mut().take();
+                    if let Some(key) = key { m.play(&key); }
                 }
             }
         });
@@ -771,6 +787,7 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
             window: window.clone(),
             header,
             video: Rc::clone(&video),
+            multi_view,
             message,
             sidebar,
             sidebar_toggle,
@@ -1977,6 +1994,7 @@ impl MainWindow {
                 }
             },
         }
+        self.multi_view.refresh();
     }
 
     /// Whether the Playback page can ask device `key` for recordings: logged
@@ -2127,6 +2145,7 @@ impl MainWindow {
     /// A click on a device's card: watch it (connecting first if need be).
     /// While the Playback page is shown, play back its recordings instead.
     fn activate(self: &Rc<Self>, key: &str) {
+        if self.multi_view.active.get() { self.sidebar.select(key); return; }
         let Some(device) = self.device(key) else { return };
         if self.playback.is_shown() {
             self.sidebar.select(key);
@@ -2148,6 +2167,11 @@ impl MainWindow {
 
     /// A click on one of a device's channels.
     fn pick_channel(self: &Rc<Self>, key: &str, channel: u8) {
+        if self.multi_view.active.get() {
+            self.sidebar.select(key);
+            self.sidebar.mark_channel(key, channel);
+            return;
+        }
         if let Some(d) = self.devices.borrow_mut().iter_mut().find(|d| d.key == key) {
             d.channel = channel;
         }
@@ -2159,6 +2183,7 @@ impl MainWindow {
     /// While the Playback page is shown, only notes the device for when the
     /// page is left.
     fn play(self: &Rc<Self>, key: &str) {
+        if self.multi_view.active.get() { *self.resume_live.borrow_mut() = Some(key.to_string()); return; }
         if self.playback.is_shown() {
             *self.resume_live.borrow_mut() = Some(key.to_string());
             if self.playback.device_key().as_deref() == Some(key) {
@@ -2281,11 +2306,13 @@ impl MainWindow {
         self.passwords.borrow_mut().remove(key);
         self.typed_logins.borrow_mut().remove(key);
         glib::spawn_future_local(secrets::forget(key.to_string()));
+        self.multi_view.refresh();
     }
 
     /// Tells every device we are leaving; the threads need a moment to get
     /// the packets out before the process exits.
     fn shutdown_all(&self) {
+        self.multi_view.stop_all();
         let links = self.links.borrow();
         for l in links.values() {
             l.link.shutdown();

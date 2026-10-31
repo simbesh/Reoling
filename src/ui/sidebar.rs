@@ -14,8 +14,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
+    Streaming,
     Connecting,
     Connected,
     /// Could not connect (or the connection dropped); the reason is the
@@ -23,6 +24,60 @@ pub enum Status {
     Failed(String),
     /// No usable password.
     LoginNeeded(String),
+}
+
+#[derive(Default)]
+struct ConnectionStatuses {
+    control: HashMap<String, Status>,
+    streams: HashMap<u64, (String, Status)>,
+}
+
+impl ConnectionStatuses {
+    fn displayed(&self, key: &str) -> Status {
+        self.control.get(key).into_iter()
+            .chain(self.streams.values().filter(|(k, _)| k == key).map(|(_, s)| s))
+            .max_by_key(|s| match s {
+                Status::Streaming => 4,
+                Status::Connected => 3,
+                Status::Connecting => 2,
+                Status::LoginNeeded(_) => 1,
+                Status::Failed(_) => 0,
+            }).cloned().unwrap_or_else(|| Status::Failed("Not connected".into()))
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_survives_control_connection_failure_and_other_tile_failure() {
+        let mut statuses = ConnectionStatuses::default();
+        statuses.control.insert("camera".into(), Status::Failed("Idle connection closed".into()));
+        statuses.streams.insert(1, ("camera".into(), Status::Streaming));
+        statuses.streams.insert(2, ("camera".into(), Status::Failed("Stream failed".into())));
+        assert_eq!(statuses.displayed("camera"), Status::Streaming);
+        statuses.control.insert("camera".into(), Status::LoginNeeded("Log in".into()));
+        assert_eq!(statuses.displayed("camera"), Status::Streaming);
+        statuses.streams.remove(&2);
+        assert_eq!(statuses.displayed("camera"), Status::Streaming);
+        statuses.streams.remove(&1);
+        assert_eq!(statuses.displayed("camera"), Status::LoginNeeded("Log in".into()));
+    }
+
+    #[test]
+    fn tile_statuses_are_per_device_and_fall_back_to_the_control_connection() {
+        let mut statuses = ConnectionStatuses::default();
+        statuses.control.insert("one".into(), Status::Connected);
+        statuses.streams.insert(1, ("one".into(), Status::Streaming));
+        statuses.streams.insert(2, ("two".into(), Status::Connecting));
+        assert_eq!(statuses.displayed("one"), Status::Streaming);
+        assert_eq!(statuses.displayed("two"), Status::Connecting);
+        statuses.streams.remove(&1);
+        assert_eq!(statuses.displayed("one"), Status::Connected);
+        statuses.streams.insert(2, ("two".into(), Status::Failed("Connection lost".into())));
+        assert_eq!(statuses.displayed("two"), Status::Failed("Connection lost".into()));
+    }
 }
 
 type ChannelHandler = Box<dyn Fn(&str, u8)>;
@@ -78,6 +133,7 @@ pub struct Sidebar {
     root: GtkBox,
     list: ListBox,
     cards: RefCell<HashMap<String, Card>>,
+    statuses: RefCell<ConnectionStatuses>,
     handlers: Handlers,
 }
 
@@ -122,7 +178,7 @@ impl Sidebar {
         scroller.set_hscrollbar_policy(gtk4::PolicyType::Never);
         root.append(&scroller);
 
-        let this = Rc::new(Self { root, list, cards: RefCell::new(HashMap::new()), handlers });
+        let this = Rc::new(Self { root, list, cards: RefCell::new(HashMap::new()), statuses: RefCell::new(ConnectionStatuses::default()), handlers });
 
         let weak = Rc::downgrade(&this);
         add.connect_clicked(move |_| {
@@ -209,6 +265,7 @@ impl Sidebar {
         frame.set_margin_top(4);
         frame.set_margin_bottom(4);
         row.set_child(Some(&frame));
+        if !device.multi_channel { super::multi_view::drag_source(&frame, &device.key, device.channel); }
         self.list.append(&row);
 
         let key = device.key.clone();
@@ -271,6 +328,8 @@ impl Sidebar {
     }
 
     pub fn remove_device(&self, key: &str) {
+        self.statuses.borrow_mut().control.remove(key);
+        self.statuses.borrow_mut().streams.retain(|_, (k, _)| k != key);
         if let Some(card) = self.cards.borrow_mut().remove(key) {
             self.list.remove(&card.row);
         }
@@ -298,9 +357,25 @@ impl Sidebar {
     }
 
     pub fn set_status(&self, key: &str, status: &Status) {
+        self.statuses.borrow_mut().control.insert(key.to_string(), status.clone());
+        self.render_status(key);
+    }
+
+    pub fn set_stream_status(&self, id: u64, key: &str, status: Option<Status>) {
+        let old = self.statuses.borrow_mut().streams.remove(&id);
+        if let Some(status) = status {
+            self.statuses.borrow_mut().streams.insert(id, (key.to_string(), status));
+        }
+        if let Some((old_key, _)) = old { if old_key != key { self.render_status(&old_key); } }
+        self.render_status(key);
+    }
+
+    fn render_status(&self, key: &str) {
+        let status = self.statuses.borrow().displayed(key);
         let cards = self.cards.borrow();
         let Some(card) = cards.get(key) else { return };
-        let (connected, text, tooltip) = match status {
+        let (connected, text, tooltip) = match &status {
+            Status::Streaming => (true, "Streaming", None),
             Status::Connecting => (false, "Connecting…", None),
             Status::Connected => (true, "Connected", None),
             Status::Failed(reason) => (false, "Not connected", Some(reason.as_str())),
@@ -357,6 +432,7 @@ impl Sidebar {
                     (s.handlers.on_channel)(&k, id);
                 }
             });
+            super::multi_view::drag_source(&button, key, channel.channel_id);
             card.channel_list.append(&button);
             buttons.push((channel.channel_id, button));
         }

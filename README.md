@@ -51,6 +51,19 @@ answers first.
   snapshots and recordings still contain the full frame.
 - Sound: the stream's audio with a volume control; Talk (microphone to the
   camera, ADPCM).
+- Multi View (local development branch): choose 2×2 or 3×3 equal tiles, a large
+  upper-left tile with five smaller tiles, or a large tile with seven smaller
+  tiles. The first Configure Layout fills the selected layout with available
+  cameras in sidebar order. Drag a sidebar camera onto a tile to replace it;
+  × clears a tile. In the large-tile layouts, click a small video or its title
+  to swap it with the large video without reconnecting either stream.
+  Assignments and the selected layout are remembered in
+  `~/.config/reoling/layouts.ini`. Named presets are separate for each layout;
+  saving an existing name replaces that preset. Load and delete presets with
+  the adjacent buttons. Each occupied tile uses its own muted connection and
+  the lightest advertised stream; leaving the page disconnects the tiles.
+  Retry streams reconnects after login or network changes. Simultaneous-view
+  capacity depends on the camera or NVR's connection limits.
 - Playback (the tab beside Live View): recorded video per camera of a Home
   Hub or NVR, or of a camera added on its own, picked in the sidebar. A
   month calendar marks the days with recordings; the day timeline shows
@@ -148,7 +161,7 @@ answers first.
 - Playback of several cameras at once (one camera per page today), and
   thumbnails: the device list and the recordings show names and times,
   no pictures.
-- Split View, zoom on cameras behind an NVR's sub-channel numbering.
+- Optical zoom on cameras behind an NVR's sub-channel numbering.
 - Playback: one download at a time per device, and the device's playback
   and live video wait while it runs; no download of several cameras or of
   a whole day at once.

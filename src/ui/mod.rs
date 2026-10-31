@@ -27,3 +27,5 @@ pub mod settings_window;
 pub mod sidebar;
 pub mod video_view;
 mod zoom_picture;
+
+mod multi_view;
