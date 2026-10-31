@@ -206,6 +206,9 @@ pub struct RecordingFile {
     pub support_sub: Option<u8>,
     pub encrypted: bool,
     pub has_audio: bool,
+    /// Recording triggers, when supplied by the file search. Some devices
+    /// only report `none`; those files do not imply a detection event.
+    pub record_types: Vec<String>,
 }
 
 impl RecordingFile {
@@ -234,6 +237,8 @@ impl RecordingFile {
             support_sub: entry.support_sub,
             encrypted: listed.encrypted,
             has_audio: listed.has_audio,
+            record_types: entry.record_type.as_deref().unwrap_or("").split(',')
+                .map(str::trim).filter(|kind| !kind.is_empty()).map(str::to_string).collect(),
         })
     }
 }
@@ -305,6 +310,22 @@ fn merge_events(mut listed: Vec<ListedEvent>) -> Vec<RecordedEvent> {
         }
     }
     events
+}
+
+/// Older cameras may only identify triggers on whole recording files. These
+/// spans include any pre/post-recording padding, unlike exact event windows.
+fn events_from_recordings(files: &[RecordingFile]) -> Vec<RecordedEvent> {
+    merge_events(files.iter().flat_map(|file| {
+        file.record_types.iter().filter_map(move |kind| {
+            let kind = kind.to_ascii_lowercase();
+            let kind = match kind.as_str() {
+                "none" | "manual" | "sched" => return None,
+                "intrusion" => "intrude".to_string(),
+                _ => kind,
+            };
+            Some(ListedEvent { start: file.start, end: file.end, kind })
+        })
+    }).collect())
 }
 
 /// The pages of one event search, as they come in.
@@ -1643,6 +1664,8 @@ impl ReolinkClient {
     /// `EVENT_SEARCH_REPLY_WAIT` for its answer; once a device has left the
     /// search's start unanswered, it is taken to have no event listing and
     /// every later search on this connection lists nothing without asking.
+    /// A 405 refusal instead falls back to file-search trigger metadata. These
+    /// markers span the recording, including its pre/post-recording padding.
     pub async fn search_events(
         &mut self,
         channel_id: u8,
@@ -1668,6 +1691,9 @@ impl ReolinkClient {
         if !CivilTime::start_of_day(day.year, day.month, day.day).is_valid() {
             return Err(Error::ProtocolError("not a valid day".to_string()));
         }
+        if self.event_search_file_fallback.contains(&(channel_id, stream)) {
+            return self.search_events_from_files(channel_id, day, stream).await;
+        }
         let uid = self.channel_uid(channel_id);
         let start = FindAlarmVideo::whole_day(channel_id, uid, stream, day.year, day.month, day.day);
         let reply = self
@@ -1680,6 +1706,10 @@ impl ReolinkClient {
             }
             other => other?,
         };
+        if reply.meta.response_code == 405 {
+            self.event_search_file_fallback.insert((channel_id, stream));
+            return self.search_events_from_files(channel_id, day, stream).await;
+        }
         expect_ok(&reply, "event search")?;
         let handle = reply_xml(&reply)?
             .find_alarm_video
@@ -1698,6 +1728,20 @@ impl ReolinkClient {
         let pages = pages?;
         let counts = (pages.pages, pages.entries);
         Ok((merge_events(pages.listed), counts))
+    }
+
+    async fn search_events_from_files(
+        &mut self,
+        channel_id: u8,
+        day: CivilTime,
+        stream: RecordStream,
+    ) -> crate::Result<(Vec<RecordedEvent>, (usize, usize))> {
+        let files = self.search_day(channel_id, day, stream).await?;
+        let events = events_from_recordings(&files);
+        if debug_replay() {
+            eprintln!("replay: event search unavailable; {} markers from {} recording files", events.len(), files.len());
+        }
+        Ok((events, (0, files.len())))
     }
 
     /// Asks for pages until one says it is the last (see
@@ -3134,6 +3178,7 @@ mod tests {
             support_sub: Some(1),
             encrypted: false,
             has_audio: true,
+            record_types: vec![],
         }
     }
 
@@ -4287,6 +4332,91 @@ mod tests {
         assert!(client.connection.lock().await.has_live_buffering(), "no replay bound may linger into live video");
         assert!(client.replay_progress().is_none());
         fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_event_search_falls_back_to_recording_triggers_and_remembers_the_pair() {
+        let (mut client, mut device) = client_and_device().await;
+        let fake = tokio::spawn(async move {
+            let start = device.recv_bc(&PLAIN).await.unwrap();
+            assert_eq!(start.meta.msg_id, MSG_ID_EVENT_SEARCH_START);
+            device.send_bc(&device_message(start.meta.msg_id, start.meta.msg_num, 0x0000, 405, None, None), &PLAIN).await.unwrap();
+            for _ in 0..2 {
+                // The second search skips the rejected command, but still
+                // gets a fresh file list for the newly requested day.
+                let start = device.recv_bc(&PLAIN).await.unwrap();
+                assert_eq!(start.meta.msg_id, MSG_ID_FILE_SEARCH_START);
+                let request = FileSearchStart::from_bytes(&body_of(&start)).unwrap();
+                assert_eq!(request.channel_id, 2);
+                assert_eq!(request.stream_type, RecordStream::Main.xml_name());
+                let offset = request.start_time.to_epoch_seconds() - t(0, 0, 0).to_epoch_seconds();
+                let handle = BcXml { file_info_list: Some(FileInfoList {
+                    version: XML_VERSION.into(),
+                    files: vec![FileInfo { handle: Some(7), ..Default::default() }],
+                }), ..Default::default() }.to_bytes();
+                device.send_bc(&reply(start.meta.msg_id, start.meta.msg_num, Some(handle)), &PLAIN).await.unwrap();
+                for range in [0..40, 40..41] {
+                    let next = device.recv_bc(&PLAIN).await.unwrap();
+                    assert_eq!(next.meta.msg_id, MSG_ID_FILE_SEARCH_NEXT);
+                    let mut page = BcXml::from_bytes(&page_xml(range.clone())).unwrap();
+                    let entries = &mut page.file_info_list.as_mut().unwrap().files;
+                    for entry in entries.iter_mut() {
+                        entry.start_time = entry.start_time.map(|time| time.add_seconds(offset));
+                        entry.end_time = entry.end_time.map(|time| time.add_seconds(offset));
+                        entry.stream_type = Some(request.stream_type.clone());
+                    }
+                    entries[0].record_type = Some(if range.start == 0 { " md, people, md " } else { "intrusion" }.into());
+                    if entries.len() > 1 { entries[1].record_type = Some("manual, sched".into()); }
+                    device.send_bc(&reply(next.meta.msg_id, next.meta.msg_num, Some(page.to_bytes())), &PLAIN).await.unwrap();
+                }
+                let end = device.recv_bc(&PLAIN).await.unwrap();
+                assert_eq!(end.meta.msg_id, MSG_ID_FILE_SEARCH_END);
+                device.send_bc(&reply(end.meta.msg_id, end.meta.msg_num, None), &PLAIN).await.unwrap();
+            }
+            // A refusal for one camera/quality must not disable others.
+            for _ in 0..2 {
+                let start = device.recv_bc(&PLAIN).await.unwrap();
+                assert_eq!(start.meta.msg_id, MSG_ID_EVENT_SEARCH_START);
+                device.send_bc(&device_message(start.meta.msg_id, start.meta.msg_num, 0x0000, 401, None, None), &PLAIN).await.unwrap();
+            }
+        });
+        for day in [t(0, 0, 0), t(0, 0, 0).add_seconds(86_400)] {
+            let events = client.search_events(2, day, RecordStream::Main).await.unwrap();
+            assert_eq!(events.len(), 2, "scheduled and unclassified recordings are not detections");
+            assert_eq!(events[0].kinds, ["md", "people"]);
+            assert_eq!(events[0].start, day.add_seconds(39 * 600));
+            assert_eq!(events[0].end, day.add_seconds(40 * 600));
+            assert_eq!(events[1].kinds, ["intrude"]);
+        }
+        for (channel, stream) in [(2, RecordStream::Sub), (1, RecordStream::Main)] {
+            let error = client.search_events(channel, t(0, 0, 0), stream).await.unwrap_err();
+            assert!(error.to_string().contains("code 401"), "other errors still surface");
+            assert!(!client.event_search_file_fallback.contains(&(channel, stream)));
+        }
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn event_file_fallback_does_not_hide_a_recording_search_failure() {
+        let (mut client, mut device) = client_and_device().await;
+        let fake = tokio::spawn(async move {
+            for (command, code) in [(MSG_ID_EVENT_SEARCH_START, 405), (MSG_ID_FILE_SEARCH_START, 500)] {
+                let request = device.recv_bc(&PLAIN).await.unwrap();
+                assert_eq!(request.meta.msg_id, command);
+                device.send_bc(&device_message(command, request.meta.msg_num, 0x0000, code, None, None), &PLAIN).await.unwrap();
+            }
+        });
+        let error = client.search_events(0, t(0, 0, 0), RecordStream::Main).await.unwrap_err();
+        assert!(error.to_string().contains("file search (code 500)"));
+        fake.await.unwrap();
+    }
+
+    #[test]
+    fn recording_event_fallback_never_invents_detections_for_unclassified_files() {
+        let mut recorded = file("test", t(1, 0, 0), t(1, 10, 0));
+        assert!(events_from_recordings(&[recorded.clone()]).is_empty());
+        recorded.record_types = vec!["none".into(), "manual".into(), "sched".into()];
+        assert!(events_from_recordings(&[recorded]).is_empty());
     }
 
     #[tokio::test]

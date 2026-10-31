@@ -1471,6 +1471,7 @@ mod tests {
             support_sub: Some(1),
             encrypted: true,
             has_audio: true,
+            record_types: vec![],
         };
         let span = FileSpan::from(&file);
         assert_eq!(span, FileSpan { start: t(14, 0, 0), end: t(14, 30, 0), encrypted: true });

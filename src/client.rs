@@ -230,6 +230,9 @@ pub struct ReolinkClient {
     /// The device left the start of an event-window search unanswered: it
     /// is not asked again on this connection (see `search_events`).
     event_search_unanswered: bool,
+    /// Channel/stream pairs that refuse event-window search with 405.
+    /// Use their recording metadata instead for the rest of this connection.
+    event_search_file_fallback: std::collections::HashSet<(u8, RecordStream)>,
     /// The running download's reader and cancel handle, if any (see
     /// `download_range`).
     download_task: Option<tokio::task::JoinHandle<replay::DownloadSummary>>,
@@ -731,6 +734,7 @@ impl ReolinkClient {
             replay_opens: 0,
             last_replay_seq: None,
             event_search_unanswered: false,
+            event_search_file_fallback: Default::default(),
             download_task: None,
             download_cancel: None,
         }

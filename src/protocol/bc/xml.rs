@@ -962,8 +962,8 @@ pub struct FileInfo {
     pub stream_type: Option<String>,
     #[serde(rename = "containsAudio", skip_serializing_if = "Option::is_none")]
     pub contains_audio: Option<u8>,
-    /// Comma list; `none` on every file entry seen. Event types come from
-    /// the event-window search instead.
+    /// Comma list of recording triggers. Some devices return `none` and
+    /// provide their detections only through the event-window search.
     #[serde(rename = "recordType", skip_serializing_if = "Option::is_none")]
     pub record_type: Option<String>,
     #[serde(rename = "sizeL", skip_serializing_if = "Option::is_none")]

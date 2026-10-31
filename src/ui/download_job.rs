@@ -347,6 +347,7 @@ mod tests {
             support_sub: None,
             encrypted: false,
             has_audio,
+            record_types: vec![],
         }
     }
 
