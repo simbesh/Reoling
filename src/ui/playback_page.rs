@@ -349,6 +349,7 @@ pub struct PlaybackPage {
     remembered: Cell<Option<Remembered>>,
     /// To be applied once the session's recordings are listed.
     restore: Cell<Option<Remembered>>,
+    auto_latest: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
     /// Set while code, not the user, changes a control.
     updating: Cell<bool>,
@@ -435,7 +436,7 @@ impl PlaybackPage {
         speed.set_selected(speed_index(ReplaySpeed::X1));
         speed.set_tooltip_text(Some("Speed"));
         let stream = DropDown::from_strings(&STREAM_LABELS);
-        stream.set_selected(stream_index(RecordStream::Sub));
+        stream.set_selected(stream_index(RecordStream::Main));
         stream.set_tooltip_text(Some("Stream"));
         let prev_event = Button::from_icon_name("media-skip-backward-symbolic");
         prev_event.set_tooltip_text(Some("Previous event"));
@@ -537,7 +538,7 @@ impl PlaybackPage {
             session: Cell::new(0),
             day: Cell::new(None),
             files: RefCell::new(None),
-            files_stream: Cell::new(RecordStream::Sub),
+            files_stream: Cell::new(RecordStream::Main),
             events: RefCell::new(None),
             events_failed: Cell::new(false),
             months: RefCell::new(HashMap::new()),
@@ -552,10 +553,11 @@ impl PlaybackPage {
             pending_seek: Cell::new(None),
             last_error: RefCell::new(None),
             want_speed: Cell::new(ReplaySpeed::X1),
-            want_stream: Cell::new(RecordStream::Sub),
+            want_stream: Cell::new(RecordStream::Main),
             want_filter: Cell::new(EventFilter::All),
             remembered: Cell::new(None),
             restore: Cell::new(None),
+            auto_latest: Cell::new(false),
             timer: RefCell::new(None),
             updating: Cell::new(false),
             download: RefCell::new(None),
@@ -736,10 +738,10 @@ impl PlaybackPage {
     pub fn enter(self: &Rc<Self>, device: Option<(&str, u8)>, readiness: Readiness) {
         self.shown.set(true);
         self.want_speed.set(ReplaySpeed::X1);
-        self.want_stream.set(RecordStream::Sub);
+        self.want_stream.set(RecordStream::Main);
         self.updating.set(true);
         self.speed.set_selected(speed_index(ReplaySpeed::X1));
-        self.stream.set_selected(stream_index(RecordStream::Sub));
+        self.stream.set_selected(stream_index(RecordStream::Main));
         self.updating.set(false);
         *self.device.borrow_mut() = device.map(|(key, channel)| (key.to_string(), channel));
         self.readiness.set(readiness);
@@ -937,6 +939,7 @@ impl PlaybackPage {
     /// Forgets the session: its events are stale from now on, the picture
     /// and the timeline are cleared.
     fn clear_session(&self) {
+        self.auto_latest.set(false);
         self.session.set(self.session.get() + 1);
         self.day.set(None);
         *self.files.borrow_mut() = None;
@@ -1053,6 +1056,7 @@ impl PlaybackPage {
     /// A click on the timeline (or an arrow key): plays from there. The
     /// cursor goes there at once.
     fn seek_to(&self, seconds: f64) {
+        self.auto_latest.set(false);
         let Some(day) = self.day.get() else { return };
         // A day listed without recordings has nothing to play (the page says
         // so already); while it is still being listed, the seek goes out.
@@ -1069,6 +1073,7 @@ impl PlaybackPage {
     }
 
     fn toggle_play(&self) {
+        self.auto_latest.set(false);
         if !self.is_ready() || !self.has_files() {
             return;
         }
@@ -1094,6 +1099,7 @@ impl PlaybackPage {
     /// The other stream has other files: the day is listed again, and the
     /// timeline keeps the old ones until they come.
     fn stream_chosen(&self, stream: RecordStream) {
+        self.auto_latest.set(false);
         self.want_stream.set(stream);
         if self.is_ready() && self.day.get().is_some() {
             self.send(|link| link.playback_stream(stream));
@@ -1124,6 +1130,7 @@ impl PlaybackPage {
                 });
             }
         }
+        self.start_latest();
         self.refresh();
     }
 
@@ -1163,7 +1170,27 @@ impl PlaybackPage {
         }
         *self.events.borrow_mut() = Some(events);
         self.show_events();
+        self.start_latest();
         self.refresh();
+    }
+
+    /// Start once both answers arrive, unless the user has already sought,
+    /// pressed Play/Pause, or chosen another day.
+    fn start_latest(&self) {
+        if !self.auto_latest.get() || !self.is_ready() { return; }
+        let Some(day) = self.day.get() else { return };
+        let target = {
+            let files = self.files.borrow();
+            let events = self.events.borrow();
+            let (Some(files), Some(events)) = (files.as_ref(), events.as_ref()) else { return };
+            files.as_ref().ok().and_then(|files| latest_start(files,
+                events.as_ref().map(Vec::as_slice).unwrap_or(&[]), self.want_filter.get(), day))
+        };
+        self.auto_latest.set(false);
+        if let Some((at, end)) = target {
+            self.timeline.show_recent_hour(end);
+            self.seek_to(at);
+        }
     }
 
     /// The filter changed: the bars follow at once; the device is not asked.
@@ -1320,6 +1347,7 @@ impl PlaybackPage {
         let Some(choosing) = self.choosing.get().filter(|c| (c.year, c.month) == (year, month)) else { return };
         if let Some(day) = latest_day(year, month, days) {
             self.open_day(day);
+            self.auto_latest.set(true);
         } else if !choosing.second {
             let (year, month) = previous_month(year, month);
             self.choosing.set(Some(Choosing { year, month, second: true }));
@@ -1840,6 +1868,22 @@ fn event_label(kinds: &[String]) -> String {
     labels.join(", ")
 }
 
+/// Latest event with the normal lead-in; without events, the final minute
+/// of the newest recording. Keep that position inside the one-hour view.
+fn latest_start(files: &[FileSpan], events: &[RecordedEvent], filter: EventFilter, day: CivilTime) -> Option<(f64, f64)> {
+    let spans: Vec<_> = spans_of(files, day).into_iter()
+        .map(|(start, end)| (start.max(0.0), end.min(86_400.0)))
+        .filter(|(start, end)| start < end).collect();
+    let &(start, end) = spans.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let at = timeline_events(events, filter, day).iter()
+        .filter(|event| spans.iter().any(|&(a, b)| event.start < b && event.end > a))
+        .map(|event| (event.start - 5.0).max(0.0))
+        .max_by(f64::total_cmp)
+        .unwrap_or((end - 60.0).max(start));
+    let end = if end - at < 3540.0 { end.max(at + 60.0) } else { at + 60.0 };
+    Some((at, end))
+}
+
 /// The starts of the events the filter admits, as seconds of `day`,
 /// sorted, each once.
 fn event_starts(events: &[RecordedEvent], filter: EventFilter, day: CivilTime) -> Vec<f64> {
@@ -1899,6 +1943,56 @@ fn filter_index(filter: EventFilter) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_playback_prefers_events_and_falls_back_to_recent_footage() {
+        let day = t(19, 0, 0, 0);
+        let files = [span(day, t(20, 0, 30, 0))];
+        assert_eq!(latest_start(&files, &events(), EventFilter::All, day).unwrap().0, 40_042.0);
+        assert_eq!(latest_start(&files, &[], EventFilter::All, day).unwrap().0, 86_340.0);
+        assert!(latest_start(&[], &events(), EventFilter::All, day).is_none());
+        let short = [span(t(19, 23, 59, 50), t(20, 0, 1, 0))];
+        assert_eq!(latest_start(&short, &[], EventFilter::All, day).unwrap().0, 86_390.0);
+    }
+
+    #[test]
+    #[ignore = "requires a display"]
+    fn default_playback_waits_for_both_answers_and_respects_manual_seeks() {
+        gtk4::init().unwrap();
+        let page = PlaybackPage::new(Rc::new(VideoView::new()), Handlers {
+            with_link: Box::new(|_, _| {}), names: Box::new(|_, _| (String::new(), String::new())),
+            download_dir: Box::new(|| None), set_download_dir: Box::new(|_| {}),
+        });
+        page.shown.set(true);
+        page.readiness.set(Readiness::Ready);
+        page.device.replace(Some(("test".into(), 0)));
+        let files = || Ok(vec![span(t(19, 0, 0, 0), t(19, 23, 59, 59))]);
+        for events_first in [false, true] {
+            page.choosing.set(Some(Choosing { year: 2026, month: 10, second: false }));
+            page.month_known(2026, 10, &[18, 19]);
+            assert!(page.auto_latest.get());
+            if events_first { page.events_answer(Ok(events())); } else { page.day_answer(files()); }
+            assert!(page.pending_seek.get().is_none());
+            if events_first { page.day_answer(files()); } else { page.events_answer(Ok(events())); }
+            assert_eq!(page.pending_seek.get().unwrap().seconds, 40_042.0);
+            assert!(page.playing.get());
+            assert!(!page.auto_latest.get());
+            page.events_answer(Ok(vec![]));
+            assert_eq!(page.pending_seek.get().unwrap().seconds, 40_042.0);
+        }
+        page.open_day(t(19, 0, 0, 0));
+        page.auto_latest.set(true);
+        page.seek_to(1000.0);
+        page.day_answer(files());
+        page.events_answer(Ok(events()));
+        assert_eq!(page.pending_seek.get().unwrap().seconds, 1000.0);
+        page.open_day(t(19, 0, 0, 0));
+        page.auto_latest.set(true);
+        page.day_answer(files());
+        page.events_answer(Err("events unavailable".into()));
+        assert_eq!(page.pending_seek.get().unwrap().seconds, 86_339.0);
+        page.leave();
+    }
 
     fn t(day: u8, h: u8, m: u8, s: u8) -> CivilTime {
         CivilTime::new(2026, 10, day, h, m, s)

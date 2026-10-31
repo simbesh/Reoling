@@ -604,6 +604,16 @@ impl PlaybackTimeline {
         *self.on_seek.borrow_mut() = Some(Rc::new(f));
     }
 
+    /// Show the hour ending at the latest footage, in device-local day time.
+    pub fn show_recent_hour(&self, end: f64) {
+        let mut state = self.state.borrow_mut();
+        state.view = clamp_view(View { start: end - 3600.0, span: 3600.0 });
+        state.follow = true;
+        state.moved_at = None;
+        drop(state);
+        self.area.queue_draw();
+    }
+
     /// Shows the whole day, and follows the cursor again.
     pub fn reset_view(&self) {
         {
@@ -1325,6 +1335,11 @@ mod tests {
         gtk4::init().unwrap();
         let timeline = PlaybackTimeline::new();
         timeline.set_day(Some((2026, 10, 28)));
+        for (end, start) in [(43_200.0, 39_600.0), (60.0, 0.0), (86_460.0, 82_800.0)] {
+            timeline.show_recent_hour(end);
+            assert_eq!(timeline.state.borrow().view, View { start, span: 3600.0 });
+        }
+
         let events: Vec<_> = [(100.0, "md"), (101.0, "people"), (102.0, "dog_cat"), (215.0, "vehicle"), (265.0, "cry")]
             .into_iter().map(|(start, kind)| TimelineEvent { start, end: start + 3.0, label: kind.into(), kinds: vec![kind.into()] }).collect();
         timeline.set_events(&events);
