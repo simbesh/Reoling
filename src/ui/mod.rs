@@ -25,6 +25,7 @@ pub mod settings_pages;
 pub mod settings_view;
 pub mod settings_window;
 pub mod sidebar;
+mod detections;
 pub mod video_view;
 mod zoom_picture;
 

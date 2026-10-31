@@ -5,6 +5,8 @@
 //! `error`/`dim-label` classes.
 
 use crate::ui::device_store::Device;
+use super::detections::{Alarms, Icons, Source};
+use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use gtk4::{
     Box as GtkBox, Button, Frame, GestureClick, Label, ListBox, ListBoxRow, MenuButton,
@@ -78,6 +80,80 @@ mod status_tests {
         statuses.streams.insert(2, ("two".into(), Status::Failed("Connection lost".into())));
         assert_eq!(statuses.displayed("two"), Status::Failed("Connection lost".into()));
     }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn live_icons_follow_channels_and_connection_lifetimes() {
+        gtk4::init().unwrap();
+        let sidebar = Sidebar::new(Handlers {
+            on_add: Box::new(|| {}), on_select: Box::new(|_| {}), on_channel: Box::new(|_, _| {}),
+            on_settings: Box::new(|_| {}), on_relogin: Box::new(|_| {}), on_remove: Box::new(|_| {}),
+        });
+        let mut device = Device::new(crate::ui::bridge::ConnectTarget::Ip {
+            addr: "127.0.0.1".parse().unwrap(), port: 9000,
+        });
+        device.name = "Driveway".into();
+        let key = device.key.clone();
+        sidebar.add_device(&device);
+        sidebar.set_stream_status(42, &key, Some(Status::Streaming));
+        let all = reoling::AlarmUpdate { channel_id: 0, states: [Some(true); 5] };
+        sidebar.set_alarms(&key, Source::Tile(42), &[all.clone()]);
+        // An idle control connection failing must not clear the tile's icons.
+        sidebar.set_status(&key, &Status::Failed("Idle connection closed".into()));
+        assert!(sidebar.cards.borrow()[&key].alarms.root.is_visible());
+        let mut hub = device.clone();
+        hub.key = "hub".into(); hub.name = "Home Hub".into(); hub.multi_channel = true;
+        sidebar.add_device(&hub);
+        sidebar.set_status("hub", &Status::Connected);
+        let channels = [0, 1].map(|channel_id| reoling::ChannelInfo {
+            channel_id, name: if channel_id == 0 { "Front garden" } else { "Nursery" }.into(),
+            online: true, streams: vec![], uid: None,
+        });
+        sidebar.set_channels("hub", &channels, 0);
+        sidebar.cards.borrow()["hub"].unfold.set_active(true);
+        sidebar.set_alarms("hub", Source::Control, &[
+            reoling::AlarmUpdate { channel_id: 0, states: [Some(true), Some(true), Some(false), Some(true), Some(false)] },
+            reoling::AlarmUpdate { channel_id: 1, states: [Some(false), Some(false), Some(false), Some(false), Some(true)] },
+        ]);
+        sidebar.set_channels("hub", &channels, 0); // A name refresh preserves alarms.
+        assert!(sidebar.cards.borrow()["hub"].channel_alarms.borrow()[&1].root.is_visible());
+
+        // Keep the sidebar narrow even when a tiling window manager gives
+        // the test window the whole screen.
+        sidebar.widget().set_halign(gtk4::Align::Start);
+        sidebar.widget().set_size_request(280, -1);
+        let window = gtk4::Window::builder().default_width(280).default_height(330).child(sidebar.widget()).build();
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..30 {
+            while context.pending() { context.iteration(false); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sidebar.widget().width(), 280, "icons must fit the sidebar");
+        if let Ok(path) = std::env::var("REOLING_TEST_SNAPSHOT") {
+            let paintable = gtk4::WidgetPaintable::new(Some(sidebar.widget()));
+            let snapshot = gtk4::Snapshot::new();
+            let (w, h) = (sidebar.widget().width(), sidebar.widget().height());
+            paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+            let node = snapshot.to_node().unwrap();
+            let renderer = gtk4::gsk::CairoRenderer::new();
+            renderer.realize(None::<&gtk4::gdk::Surface>).unwrap();
+            let texture = renderer.render_texture(&node, None);
+            texture.save_to_png(path).unwrap();
+            renderer.unrealize();
+        }
+        sidebar.set_stream_status(42, &key, None);
+        assert!(!sidebar.cards.borrow()[&key].alarms.root.is_visible());
+        let mut offline = channels.clone(); offline[1].online = false;
+        sidebar.set_channels("hub", &offline, 0);
+        assert_eq!(sidebar.alarms.borrow().visible("hub", Some(1), Instant::now()), [false; 5]);
+        sidebar.set_status("hub", &Status::Failed("Disconnected".into()));
+        assert!(!sidebar.cards.borrow()["hub"].alarms.root.is_visible());
+        sidebar.remove_device("hub");
+        sidebar.set_alarms("hub", Source::Tile(2), &[all]); // A late report cannot recreate a removed device.
+        assert_eq!(sidebar.alarms.borrow().visible("hub", None, Instant::now()), [false; 5]);
+        window.close();
+    }
 }
 
 type ChannelHandler = Box<dyn Fn(&str, u8)>;
@@ -95,6 +171,8 @@ pub struct Handlers {
 }
 
 struct Card {
+    alarms: Icons,
+    channel_alarms: RefCell<HashMap<u8, Icons>>,
     row: ListBoxRow,
     name: Label,
     dot: Label,
@@ -130,6 +208,7 @@ fn show_channels(buttons: &[(u8, ToggleButton)], unfolded: bool, current: u8) {
 }
 
 pub struct Sidebar {
+    alarms: RefCell<Alarms>,
     root: GtkBox,
     list: ListBox,
     cards: RefCell<HashMap<String, Card>>,
@@ -178,7 +257,17 @@ impl Sidebar {
         scroller.set_hscrollbar_policy(gtk4::PolicyType::Never);
         root.append(&scroller);
 
-        let this = Rc::new(Self { root, list, cards: RefCell::new(HashMap::new()), statuses: RefCell::new(ConnectionStatuses::default()), handlers });
+        let this = Rc::new(Self { root, list, cards: RefCell::new(HashMap::new()), statuses: RefCell::new(ConnectionStatuses::default()), alarms: RefCell::new(Alarms::default()), handlers });
+
+        let weak = Rc::downgrade(&this);
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(sidebar) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let now = Instant::now();
+            for (key, card) in sidebar.cards.borrow().iter() {
+                sidebar.render_alarms(key, card, now);
+            }
+            glib::ControlFlow::Continue
+        });
 
         let weak = Rc::downgrade(&this);
         add.connect_clicked(move |_| {
@@ -244,8 +333,11 @@ impl Sidebar {
         let status = Label::new(None);
         status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         status.set_halign(gtk4::Align::Start);
+        status.set_hexpand(true);
+        let alarms = Icons::new();
         status_row.append(&dot);
         status_row.append(&status);
+        status_row.append(&alarms.root);
         head.append(&status_row);
         card.append(&head);
 
@@ -313,6 +405,8 @@ impl Sidebar {
         self.cards.borrow_mut().insert(
             device.key.clone(),
             Card {
+                alarms,
+                channel_alarms: RefCell::new(HashMap::new()),
                 row,
                 name,
                 dot,
@@ -328,6 +422,7 @@ impl Sidebar {
     }
 
     pub fn remove_device(&self, key: &str) {
+        self.alarms.borrow_mut().remove(key);
         self.statuses.borrow_mut().control.remove(key);
         self.statuses.borrow_mut().streams.retain(|_, (k, _)| k != key);
         if let Some(card) = self.cards.borrow_mut().remove(key) {
@@ -357,16 +452,25 @@ impl Sidebar {
     }
 
     pub fn set_status(&self, key: &str, status: &Status) {
+        if !matches!(status, Status::Connected | Status::Streaming) {
+            self.clear_alarms(key, Source::Control);
+        }
         self.statuses.borrow_mut().control.insert(key.to_string(), status.clone());
         self.render_status(key);
     }
 
     pub fn set_stream_status(&self, id: u64, key: &str, status: Option<Status>) {
+        if !matches!(status, Some(Status::Connected | Status::Streaming)) {
+            self.clear_alarms(key, Source::Tile(id));
+        }
         let old = self.statuses.borrow_mut().streams.remove(&id);
         if let Some(status) = status {
             self.statuses.borrow_mut().streams.insert(id, (key.to_string(), status));
         }
-        if let Some((old_key, _)) = old { if old_key != key { self.render_status(&old_key); } }
+        if let Some((old_key, _)) = old { if old_key != key {
+            self.clear_alarms(&old_key, Source::Tile(id));
+            self.render_status(&old_key);
+        } }
         self.render_status(key);
     }
 
@@ -397,6 +501,30 @@ impl Sidebar {
         card.status.set_tooltip_text(tooltip);
     }
 
+    pub fn set_alarms(&self, key: &str, source: Source, updates: &[reoling::AlarmUpdate]) {
+        let cards = self.cards.borrow();
+        let Some(card) = cards.get(key) else { return };
+        let now = Instant::now();
+        self.alarms.borrow_mut().update(key, source, updates, now);
+        self.render_alarms(key, card, now);
+    }
+
+    pub fn clear_alarms(&self, key: &str, source: Source) {
+        self.alarms.borrow_mut().clear_source(key, source);
+        if let Some(card) = self.cards.borrow().get(key) {
+            self.render_alarms(key, card, Instant::now());
+        }
+    }
+
+    fn render_alarms(&self, key: &str, card: &Card, now: Instant) {
+        let alarms = self.alarms.borrow();
+        // A hub's header also summarises alarms while its channels are folded.
+        card.alarms.show(alarms.visible(key, None, now));
+        for (channel, icons) in card.channel_alarms.borrow().iter() {
+            icons.show(alarms.visible(key, Some(*channel), now));
+        }
+    }
+
     /// Lists the device's connected channels by name under its card. Without
     /// any, the card stays a plain single-camera card.
     pub fn set_channels(
@@ -408,6 +536,8 @@ impl Sidebar {
         let cards = self.cards.borrow();
         let Some(card) = cards.get(key) else { return };
         let online: Vec<&reoling::ChannelInfo> = channels.iter().filter(|c| c.online).collect();
+        self.alarms.borrow_mut().retain_channels(key, channels);
+        card.channel_alarms.borrow_mut().clear();
         while let Some(child) = card.channel_list.first_child() {
             card.channel_list.remove(&child);
         }
@@ -422,7 +552,13 @@ impl Sidebar {
             let text = Label::new(Some(&label));
             text.set_halign(gtk4::Align::Start);
             text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            button.set_child(Some(&text));
+            text.set_hexpand(true);
+            let contents = GtkBox::new(Orientation::Horizontal, 6);
+            let alarms = Icons::new();
+            contents.append(&text);
+            contents.append(&alarms.root);
+            card.channel_alarms.borrow_mut().insert(channel.channel_id, alarms);
+            button.set_child(Some(&contents));
             button.add_css_class("flat");
             button.set_active(channel.channel_id == current);
             let (id, k) = (channel.channel_id, key.to_string());
@@ -440,6 +576,7 @@ impl Sidebar {
         card.current.set(current);
         show_channels(&buttons, card.unfold.is_active(), current);
         *card.channel_buttons.borrow_mut() = buttons;
+        self.render_alarms(key, card, Instant::now());
     }
 
     /// Marks the channel being watched.

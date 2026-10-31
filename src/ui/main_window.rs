@@ -613,10 +613,15 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
         pages.add_titled(playback.widget(), Some("playback"), "Playback");
         let catalog_owner = weak.clone();
         let stream_sidebar = Rc::downgrade(&sidebar);
+        let alarm_sidebar = Rc::downgrade(&sidebar);
         let multi_view = super::multi_view::MultiView::new(Box::new(move || {
             catalog_owner.upgrade().map(|m| (m.devices.borrow().clone(), m.passwords.borrow().clone())).unwrap_or_default()
         }), uid_transport, Rc::new(move |id, key, status| {
             if let Some(sidebar) = stream_sidebar.upgrade() { sidebar.set_stream_status(id, key, status); }
+        }), Rc::new(move |id, key, alarms| {
+            if let Some(sidebar) = alarm_sidebar.upgrade() {
+                sidebar.set_alarms(key, super::detections::Source::Tile(id), alarms);
+            }
         }));
         pages.add_titled(&multi_view.root, Some("multi"), "Multi View");
         let w = weak.clone();
@@ -1714,6 +1719,7 @@ impl MainWindow {
 
     fn on_event(self: &Rc<Self>, key: &str, event: DeviceEvent) {
         match event {
+            DeviceEvent::Alarms(alarms) => self.sidebar.set_alarms(key, super::detections::Source::Control, &alarms),
             DeviceEvent::Connected(identity) => {
                 // A typed user name that has logged in is the device's now;
                 // apply_identity below writes the device list to disk.

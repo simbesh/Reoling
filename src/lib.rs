@@ -18,6 +18,7 @@ pub mod talk;
 pub mod encoding;
 
 pub use protocol::{Error, LoginRefusal, Result};
+pub use protocol::bc::alarm::{AlarmUpdate, Detection};
 pub use client::{looks_multi_channel, ChannelAbilities, ChannelInfo, DeviceIdentity, DeviceUpdate, DeviceInfoSummary, MonitorPoint, PtzPreset, ReolinkClient, StreamProfile, VideoFrame, VideoType};
 pub use client::{
     file_for_time, next_file, sort_and_dedup_files, DownloadCancel, DownloadProgress, DownloadStream, DownloadSummary,

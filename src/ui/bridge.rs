@@ -16,6 +16,7 @@ pub use crate::ui::playback_driver::{FileSpan, PlaybackEvent, PlayerPhase, Playe
 
 /// What a device's connection tells the UI.
 pub enum DeviceEvent {
+    Alarms(Vec<reoling::AlarmUpdate>),
     /// Logged in; carries the device's own name and model.
     Connected(DeviceIdentity),
     /// The device (NVR / Home Hub) described its channels.
@@ -756,6 +757,7 @@ pub fn spawn_device(
                     Some(frame) = audio.recv() => audio_out.push(&frame),
                     Some(update) = channel_updates.recv() => {
                         let event = match update {
+                            DeviceUpdate::Alarms(alarms) => DeviceEvent::Alarms(alarms),
                             DeviceUpdate::Channels(channels) => {
                                 // An NVR's list carries no names; ask for the
                                 // ones we do not have (once per channel).

@@ -91,6 +91,7 @@ impl ChannelAbilities {
 /// request whose reader was busy streaming.
 #[derive(Debug, Clone)]
 pub enum DeviceUpdate {
+    Alarms(Vec<crate::AlarmUpdate>),
     Channels(Vec<ChannelInfo>),
     ChannelName { channel_id: u8, name: String },
     /// What each channel's camera can do.
@@ -413,6 +414,11 @@ fn pushed_update(
     pending_images: &std::sync::Mutex<HashMap<u16, ImageKind>>,
     channel_uids: &std::sync::Mutex<HashMap<u8, CameraUid>>,
 ) -> Option<DeviceUpdate> {
+    if bc.meta.msg_id == MSG_ID_ALARM_EVENT {
+        let BcBody::Modern(ModernMsg { payload: Some(payload), .. }) = &bc.body else { return None };
+        let alarms = crate::protocol::bc::alarm::parse(payload).ok()?;
+        return (!alarms.is_empty()).then_some(DeviceUpdate::Alarms(alarms));
+    }
     // A reply to one of a settings page's reads goes to its page and
     // nowhere else (its id would mean something else below); nothing else
     // is routed by message number.
@@ -1961,6 +1967,16 @@ mod tests {
         // 3. Preview request -> ack (response_code 200, empty body).
         let preview = conn.recv_bc(&enc).await.unwrap();
         assert_eq!(preview.meta.msg_id, MSG_ID_VIDEO);
+        let alarm = |active: bool| Bc {
+            meta: BcMeta { msg_id: MSG_ID_ALARM_EVENT, channel_id: 0, stream_type: 0, msg_num: 0, response_code: 200, class: 0x6414 },
+            body: BcBody::Modern(ModernMsg {
+                extension_xml: None,
+                payload: Some(format!("<body><AlarmEventList><AlarmEvent><channelId>2</channelId><status>{}</status><AItype>{}</AItype></AlarmEvent></AlarmEventList></body>",
+                    if active { "MD" } else { "none" }, if active { "people,vehicle,dog_cat,cry" } else { "none" }).into_bytes()),
+            }),
+        };
+        // An encrypted alarm can precede the Preview acknowledgement.
+        conn.send_bc(&alarm(true), &enc).await.unwrap();
         let ack = Bc {
             meta: BcMeta {
                 msg_id: MSG_ID_VIDEO,
@@ -2012,6 +2028,8 @@ mod tests {
             }),
         };
         conn.send_bc(&video_data, &enc).await.unwrap();
+        // Its clear can arrive between media frames on the same connection.
+        conn.send_bc(&alarm(false), &enc).await.unwrap();
 
         // 5. A second Iframe on the same connection, to prove start_video
         // keeps yielding frames without a second start_video call.
@@ -2071,6 +2089,8 @@ mod tests {
         );
         let mut client = ReolinkClient::from_connection(client_conn, EncryptionProtocol::Unencrypted);
 
+        let mut updates = client.take_channel_updates().unwrap();
+
         let _device_info = client.login("admin", "swordfish").await.unwrap();
 
         let mut frames = client.start_video(0, StreamProfile::Main).await.unwrap();
@@ -2083,6 +2103,12 @@ mod tests {
         let second = frames.next().await.unwrap().unwrap();
         assert_eq!(second.data, vec![9, 9, 9]);
         assert_eq!(second.microseconds, 1000);
+
+        for active in [true, false] {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(2), updates.recv()).await.unwrap().unwrap();
+            let DeviceUpdate::Alarms(alarms) = update else { panic!("expected live alarm update") };
+            assert_eq!(alarms, vec![crate::AlarmUpdate { channel_id: 2, states: [Some(active); 5] }]);
+        }
 
         fake_camera.await.unwrap();
     }

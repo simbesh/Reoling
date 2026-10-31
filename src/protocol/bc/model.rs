@@ -56,6 +56,8 @@ pub const MSG_ID_STREAM_INFO: u32 = 146;
 /// Empty request the official app sends after login; the device then starts
 /// pushing its channel list and alarm events.
 pub const MSG_ID_SUBSCRIBE: u32 = 192;
+/// Per-channel live motion and AI detection state.
+pub const MSG_ID_ALARM_EVENT: u32 = 33;
 /// Pushed by NVRs / Home Hubs: the channel list. Not requestable.
 pub const MSG_ID_CHANNEL_INFO: u32 = 145;
 

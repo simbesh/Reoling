@@ -220,10 +220,12 @@ pub fn drag_source(widget: &impl IsA<gtk4::Widget>, key: &str, channel: u8) {
     widget.add_controller(source);
 }
 type StreamStatus = Rc<dyn Fn(u64, &str, Option<Status>)>;
+type StreamAlarms = Rc<dyn Fn(u64, &str, &[reoling::AlarmUpdate])>;
 
 struct Tile {
     id: u64,
     on_status: StreamStatus,
+    on_alarms: StreamAlarms,
     index: Cell<usize>,
     root: GtkBox,
     video: Rc<VideoView>,
@@ -313,6 +315,13 @@ impl Tile {
                     break;
                 };
                 match event {
+                    DeviceEvent::Alarms(alarms) => (t.on_alarms)(t.id, &camera.key, &alarms),
+                    DeviceEvent::Channels(channels) => {
+                        let offline: Vec<_> = channels.iter().filter(|c| !c.online).map(|c| reoling::AlarmUpdate {
+                            channel_id: c.channel_id, states: [Some(false); 5],
+                        }).collect();
+                        (t.on_alarms)(t.id, &camera.key, &offline);
+                    }
                     DeviceEvent::Connected(_) => {
                         t.report(Some(Status::Connected));
                         if let Some(link) = t.link.borrow().as_ref() {
@@ -359,6 +368,7 @@ impl Drop for Tile {
 type Catalog = Box<dyn Fn() -> (Vec<Device>, std::collections::HashMap<String, String>)>;
 pub struct MultiView {
     on_status: StreamStatus,
+    on_alarms: StreamAlarms,
     pub root: GtkBox,
     grid: gtk4::Grid,
     config: RefCell<Config>,
@@ -372,7 +382,7 @@ pub struct MultiView {
     notice: gtk4::Label,
 }
 impl MultiView {
-    pub fn new(catalog: Catalog, transport: UidTransport, on_status: StreamStatus) -> Rc<Self> {
+    pub fn new(catalog: Catalog, transport: UidTransport, on_status: StreamStatus, on_alarms: StreamAlarms) -> Rc<Self> {
         let config = Config::load();
         let root = GtkBox::new(Orientation::Vertical, 6);
         let bar = GtkBox::new(Orientation::Horizontal, 6);
@@ -442,6 +452,7 @@ impl MultiView {
         root.append(&grid);
         let this = Rc::new(Self {
             on_status,
+            on_alarms,
             root,
             grid,
             config: RefCell::new(config),
@@ -754,6 +765,7 @@ impl MultiView {
             let tile = Rc::new(Tile {
                 id: rand::random(),
                 on_status: Rc::clone(&self.on_status),
+                on_alarms: Rc::clone(&self.on_alarms),
                 index: Cell::new(index),
                 root,
                 video,
@@ -840,6 +852,7 @@ mod tests {
             Rc::new(move |id, key, status| {
                 received.borrow_mut().push((id, key.to_string(), status))
             }),
+            Rc::new(|_, _, _| {}),
         );
         let group = view.root.first_child().unwrap().first_child().unwrap();
         let mut buttons = Vec::new();
