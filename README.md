@@ -9,7 +9,122 @@ a device's UID (no manual IP/port configuration, no cloud account required).
 Reoling is not affiliated with, endorsed by, or sponsored by Reolink.
 "Reolink" is a trademark of its respective owner.
 
-## Screenshots
+## Local features
+
+The `local-features` branch contains the additions below. `main` follows
+[upstream Reoling](https://github.com/derSobi/Reoling). Mouse-wheel zoom and
+drag panning are already upstream through [PR #2](https://github.com/derSobi/Reoling/pull/2).
+See [Maintaining the local branch](docs/local-features.md) for the commit
+inventory and update workflow.
+
+These screenshots show the app's GTK widgets with demo camera images and
+simulated events. Click an image to inspect it at full size.
+
+### Camera layouts and saved presets
+
+Choose a single camera, 2×2, 3×3, a large camera with five smaller tiles,
+or a large camera with seven smaller tiles. Assign cameras by dragging from
+the sidebar. Each layout remembers its camera order and has its own named
+presets.
+
+<p>
+  <img src="docs/screenshots/local/live-layouts.png" alt="Large camera with five smaller live tiles and visual layout buttons" width="49%">
+  <img src="docs/screenshots/local/nine-camera-layout.png" alt="Nine cameras in the 3 by 3 layout" width="49%">
+</p>
+
+The adjacent menu configures layouts and saves, loads or deletes presets.
+
+![Layout configuration and named presets](docs/screenshots/local/layout-presets.png)
+
+### One live workspace, with controls for the selected camera
+
+Click a tile to select it. Its blue border identifies the camera controlled
+by the shared audio, snapshot, recording, PTZ and channel controls. Drag
+between tiles to swap cameras; the drag preview shows the camera name.
+
+Changing layouts or presets keeps matching cameras streaming, including
+when moving to 1×1. Main/Sub changes keep the existing video playing until
+the replacement can draw. In large/small layouts, the large tile selects
+Main and the smaller tiles select Sub.
+
+![Selected tile with Main/Sub and clear controls](docs/screenshots/local/selected-tile-controls.png)
+
+### Zoom and pan survive quality changes
+
+Switching between Sub and Main preserves the current crop, even when the
+resolution changes. Switching to another camera still resets the view.
+The same demo crop is shown below, first on Sub and then on Main.
+
+<p>
+  <img src="docs/screenshots/local/zoom-sub.png" alt="Zoomed camera crop with Sub quality selected" width="49%">
+  <img src="docs/screenshots/local/zoom-main.png" alt="The same zoom and pan position after switching to Main quality" width="49%">
+</p>
+
+### Full-frame tiles with hover controls
+
+Video fills the tile without a permanent header row. Hover to reveal the
+Main/Sub toggle and clear button over the top-right of the picture.
+
+![Single-camera tile with controls over the video](docs/screenshots/local/single-camera-controls.png)
+
+### Live detection icons
+
+The device list shows motion, person, vehicle, pet/animal and crying icons
+from the camera's live alarm messages. Multiple detections can appear
+together. Hub/NVR headers summarise their channels, brief detections remain
+visible for two seconds, and disconnection clears the affected source.
+Availability depends on the camera and its detection settings.
+
+![Live detection icons beside a camera and individual hub channels](docs/screenshots/local/live-detection-icons.png)
+
+### Readable playback events with a five-second lead-in
+
+Raised icon badges connect to each event's time. Nearby badges spread out;
+crowded groups open a chooser. Clicking a badge or event band starts five
+seconds before the event, within the day and available footage. Clicking
+the recording band still seeks to the exact time.
+
+![Playback timeline with raised detection badges](docs/screenshots/local/playback-event-badges.png)
+
+### Start playback at the newest event
+
+Playback defaults to Main quality and opens the newest recorded day at its
+latest matching event, with the five-second lead-in and a one-hour view.
+Without events, it starts near the end of the newest recording. A manual
+seek, playback action, day change or quality change cancels automatic
+positioning.
+
+In this demo, the latest event starts at 10:24:10 and playback starts at
+10:24:05.
+
+![Main-stream playback opened five seconds before the latest event](docs/screenshots/local/latest-event-playback.png)
+
+### Event support for cameras with recording-only detections
+
+Cameras that reject the separate event search with code 405 use detection
+labels attached to their recording files. These markers cover whole clips,
+including pre/post-recording time. Cameras supporting exact event windows
+continue to use them. Unlabelled, scheduled and manual recordings do not
+become invented detection events.
+
+![Detection markers spanning complete recording clips](docs/screenshots/local/recording-event-fallback.png)
+
+### Combined motion and smart-detection buttons
+
+Overlapping detection types starting within two seconds share one button
+with both icons. Separate visits remain separate. Filtering happens before
+grouping, so the Person filter keeps the original person-detection timings.
+Previous/next-event navigation follows the same displayed groups.
+
+All events, with motion and person combined:
+
+![Combined motion and person event markers](docs/screenshots/local/combined-detection-markers.png)
+
+The same events with the Person filter:
+
+![Person-only event markers with their original timings](docs/screenshots/local/person-event-filter.png)
+
+## Upstream screenshots
 
 <p align="center">
   <img src="docs/screenshots/main-screen.png" alt="Live view of a night camera stream, with the Home Hub Pro and RLN36 NVR devices and the camera controls" width="49%">
@@ -38,32 +153,47 @@ answers first.
   *Connected* / *Not connected*; one password per device, kept in the desktop
   keyring; the device's own name, channels (with their names) and the streams
   each channel offers (main / extern / sub) are read from the device.
-- Live view: click a device or one of its channels; the lightest stream is
-  the default; Stop freezes the picture and becomes Play; the last stream
-  restarts on the next start; fullscreen with a control bar that slides in;
+- Live detection icons in the device list: overlapping dots for motion, a
+  runner for a person, a car for a vehicle, a paw for pets/animals and a
+  crying baby for cry detection. Icons follow the camera's alarm messages
+  in Live View; availability depends on the camera and its
+  detection settings. Brief events remain visible for two seconds, and
+  connection loss clears them. Hub/NVR headers summarise their channels.
+- Live view: click a device or one of its channels to load it into the selected
+  tile. The single-camera layout defaults to Main stream; fullscreen has a
+  control bar that slides in;
   a latency setting (Low / Balanced / Smooth) trades reaction time for
   smoothness over a poor connection.
 - Digital video zoom in live view and playback: scroll up over the picture
   to zoom in at the pointer, and down to zoom out, up to 16×. Left-click and
   drag to pan while zoomed in; middle-click restores the whole picture.
   Zoom stays when resizing or entering
-  fullscreen and resets when switching cameras or streams. It respects Stretch Mode;
+  fullscreen or changing live stream quality, and resets when switching
+  cameras. It respects Stretch Mode;
   snapshots and recordings still contain the full frame.
 - Sound: the stream's audio with a volume control; Talk (microphone to the
   camera, ADPCM).
-- Multi View (local development branch): choose 2×2 or 3×3 equal tiles, a large
-  upper-left tile with five smaller tiles, or a large tile with seven smaller
-  tiles. The first Configure Layout fills the selected layout with available
-  cameras in sidebar order. Drag a sidebar camera onto a tile to replace it;
-  × clears a tile. In the large-tile layouts, click a small video or its title
-  to swap it with the large video without reconnecting either stream.
-  Assignments and the selected layout are remembered in
+- Live layouts: choose 1×1, 2×2, 3×3, a large tile with five smaller tiles,
+  or a large tile with seven smaller tiles from the Live View toolbar.
+  Layout configuration and named presets are in the adjacent menu.
+  New grid layouts fill with available cameras in sidebar order.
+  Changing layouts or loading presets keeps matching cameras streaming,
+  including 1×1, with their current quality and zoom. Only added cameras
+  start a new stream; cameras left out of the new layout stop.
+  Drag cameras onto tiles to replace them, or drag between tiles to swap.
+  Click a tile to select it: its blue border identifies the camera controlled
+  by the shared toolbar, and only that tile's audio plays. The top-left tile
+  starts selected. Snapshot, recording, stream quality, Stop/Play, camera
+  controls and channel navigation apply to that selection.
+  Hover a tile for its Main/Sub toggle and clear button. In large/small
+  layouts, moving into the large tile selects Main and into a small tile
+  selects Sub. Equal-size layouts preserve quality during swaps. Quality
+  changes keep the existing video visible until the replacement is ready,
+  preserving zoom and pan when the new stream takes over.
+  The selected layout and camera order resume on startup, stored in
   `~/.config/reoling/layouts.ini`. Named presets are separate for each layout;
-  saving an existing name replaces that preset. Load and delete presets with
-  the adjacent buttons. Each occupied tile uses its own muted connection and
-  the lightest advertised stream; leaving the page disconnects the tiles.
-  Retry streams reconnects after login or network changes. Simultaneous-view
-  capacity depends on the camera or NVR's connection limits.
+  saving an existing name replaces it. Leaving Live View stops live streams.
+  Simultaneous-view capacity depends on the camera or NVR's connection limits.
 - Playback (the tab beside Live View): recorded video per camera of a Home
   Hub or NVR, or of a camera added on its own, picked in the sidebar. A
   month calendar marks the days with recordings; the day timeline shows
@@ -74,7 +204,16 @@ answers first.
   the recording's sound plays in sync with the picture, at the volume set
   for live view; the other speeds are silent. The camera's detections
   are drawn as event bars over the recordings on the day timeline (the
-  tooltip names them), a detection filter narrows them to any motion,
+  tooltip names them). Cameras that refuse event searches use the detection
+  types attached to recordings instead; these markers cover the full clip,
+  including pre/post-recording time. Overlapping detection types starting
+  within two seconds share one marker; filtering preserves the original
+  timings for the chosen detection type. Raised icon badges connect to each event's time;
+  nearby badges spread out, and numbered groups open an event chooser when
+  the row is full. Click an event badge or band to play from five
+  seconds before the event, clamped to midnight and available footage;
+  click the recording band below it to seek to an exact time. A detection
+  filter narrows events to any motion,
   person, vehicle, animal, package or line crossing / zone, and
   previous/next-event buttons jump between them. It runs over the same
   UDP P2P connection as live video, which pauses while the tab is open
