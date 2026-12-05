@@ -44,7 +44,7 @@ pub fn aes_decrypt(key: [u8; 16], buf: &[u8]) -> Vec<u8> {
 
 /// The encryption scheme negotiated during login. `Aes` covers the control
 /// channel only; the video stream itself is unencrypted for the cameras we
-/// target in the MVP.
+/// target.
 #[derive(Debug, Clone)]
 pub enum EncryptionProtocol {
     Unencrypted,
@@ -70,8 +70,8 @@ impl EncryptionProtocol {
     }
 }
 
-/// Fixed 8-byte XOR key used by the "BCEncrypt" scheme (cameras/firmwares
-/// from before ~2021). Byte `i` of the buffer is XORed with
+/// Fixed 8-byte XOR key used by the "BCEncrypt" scheme. Byte `i` of the
+/// buffer is XORed with
 /// `BC_XOR_KEY[(offset + i) % 8]` and then with `offset as u8` (the low byte
 /// of the header's payload offset).
 const BC_XOR_KEY: [u8; 8] = [0x1F, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78, 0xFF];

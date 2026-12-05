@@ -86,7 +86,7 @@ mod status_tests {
     fn live_icons_follow_channels_and_connection_lifetimes() {
         gtk4::init().unwrap();
         let sidebar = Sidebar::new(Handlers {
-            on_add: Box::new(|| {}), on_select: Box::new(|_| {}), on_channel: Box::new(|_, _| {}),
+            on_trial: Box::new(|_| {}), on_add: Box::new(|| {}), on_select: Box::new(|_| {}), on_channel: Box::new(|_, _| {}),
             on_settings: Box::new(|_| {}), on_relogin: Box::new(|_| {}), on_remove: Box::new(|_| {}),
         });
         let mut device = Device::new(crate::ui::bridge::ConnectTarget::Ip {
@@ -164,10 +164,12 @@ pub struct Handlers {
     pub on_select: Box<dyn Fn(&str)>,
     /// Click on one of its channels.
     pub on_channel: ChannelHandler,
-    /// "Device settings…" in the card's menu (an NVR or Home Hub).
+    /// "Device settings…" in the card's menu.
     pub on_settings: Box<dyn Fn(&str)>,
     pub on_relogin: Box<dyn Fn(&str)>,
     pub on_remove: Box<dyn Fn(&str)>,
+    /// "Try other live view requests…" in the card's menu.
+    pub on_trial: Box<dyn Fn(&str)>,
 }
 
 struct Card {
@@ -178,8 +180,11 @@ struct Card {
     dot: Label,
     status: Label,
     /// The menu's "Device settings…" entry, sensitive only while the
-    /// device is a connected NVR or Home Hub.
+    /// device is connected.
     settings: Button,
+    /// The menu's "Try other live view requests…" entry: shown while the
+    /// diagnostic log is on, sensitive after the device refused live view.
+    trial: Button,
     unfold: ToggleButton,
     channel_list: GtkBox,
     /// The channel buttons, in list order, with their channel numbers.
@@ -214,11 +219,20 @@ pub struct Sidebar {
     cards: RefCell<HashMap<String, Card>>,
     statuses: RefCell<ConnectionStatuses>,
     handlers: Handlers,
+    /// Whether the cards' menus show the trial entry (see `set_trials_shown`).
+    trials_shown: Cell<bool>,
 }
 
 /// The connected dot in the theme's accent colour. The colour is the
 /// theme's own named one, not ours.
-const DOT_CSS: &str = ".status-connected { color: @theme_selected_bg_color; }";
+///
+/// A card's menu is a child of its row, and Mint-Y (Linux Mint 22) colours every flat button inside a selected row
+/// white (`row:selected button.flat`), the menu's entries included: white on the menu's white. The entries
+/// therefore name the theme's ordinary text colour, and its dimmed one while they cannot be used.
+const DOT_CSS: &str = ".status-connected { color: @theme_selected_bg_color; } \
+                       popover.card-menu button, popover.card-menu button label { color: @theme_fg_color; } \
+                       popover.card-menu button:disabled, popover.card-menu button:disabled label \
+                       { color: @insensitive_fg_color; }";
 
 impl Sidebar {
     pub fn new(handlers: Handlers) -> Rc<Self> {
@@ -257,7 +271,7 @@ impl Sidebar {
         scroller.set_hscrollbar_policy(gtk4::PolicyType::Never);
         root.append(&scroller);
 
-        let this = Rc::new(Self { root, list, cards: RefCell::new(HashMap::new()), statuses: RefCell::new(ConnectionStatuses::default()), alarms: RefCell::new(Alarms::default()), handlers });
+        let this = Rc::new(Self { root, list, cards: RefCell::new(HashMap::new()), statuses: RefCell::new(ConnectionStatuses::default()), alarms: RefCell::new(Alarms::default()), handlers, trials_shown: Cell::new(false) });
 
         let weak = Rc::downgrade(&this);
         glib::timeout_add_local(Duration::from_millis(250), move || {
@@ -311,17 +325,27 @@ impl Sidebar {
         menu.set_icon_name("emblem-system-symbolic");
         menu.add_css_class("flat");
         let popover = Popover::new();
+        popover.add_css_class("card-menu");
         let menu_box = GtkBox::new(Orientation::Vertical, 2);
         let settings = Button::with_label("Device settings…");
         let relogin = Button::with_label("Change login…");
         let remove = Button::with_label("Remove device");
+        let trial = Button::with_label("Try other live view requests…");
+        trial.add_css_class("flat");
+        trial.set_sensitive(false);
+        trial.set_visible(self.trials_shown.get());
+        trial.set_tooltip_text(Some(
+            "Asks the camera for live video in the other ways Reoling knows and writes the answers to the \
+             diagnostic log",
+        ));
         settings.add_css_class("flat");
         settings.set_sensitive(false);
-        settings.set_tooltip_text(Some("The settings of a connected NVR or Home Hub"));
+        settings.set_tooltip_text(Some("The settings of a connected device"));
         relogin.add_css_class("flat");
         remove.add_css_class("flat");
         menu_box.append(&settings);
         menu_box.append(&relogin);
+        menu_box.append(&trial);
         menu_box.append(&remove);
         popover.set_child(Some(&menu_box));
         menu.set_popover(Some(&popover));
@@ -396,6 +420,15 @@ impl Sidebar {
         });
         let key = device.key.clone();
         let weak = Rc::downgrade(self);
+        let pop = popover.clone();
+        trial.connect_clicked(move |_| {
+            pop.popdown();
+            if let Some(s) = weak.upgrade() {
+                (s.handlers.on_trial)(&key);
+            }
+        });
+        let key = device.key.clone();
+        let weak = Rc::downgrade(self);
         remove.connect_clicked(move |_| {
             if let Some(s) = weak.upgrade() {
                 (s.handlers.on_remove)(&key);
@@ -412,6 +445,7 @@ impl Sidebar {
                 dot,
                 status,
                 settings,
+                trial,
                 unfold,
                 channel_list,
                 channel_buttons,
@@ -444,10 +478,27 @@ impl Sidebar {
     }
 
     /// Whether the card's menu offers the device's own settings (a
-    /// connected NVR or Home Hub).
+    /// connected device).
     pub fn set_settings_available(&self, key: &str, available: bool) {
         if let Some(card) = self.cards.borrow().get(key) {
             card.settings.set_sensitive(available);
+        }
+    }
+
+    /// Whether the card's menu can start a trial now (the device refused
+    /// live view, and no trial runs).
+    pub fn set_trial_available(&self, key: &str, available: bool) {
+        if let Some(card) = self.cards.borrow().get(key) {
+            card.trial.set_sensitive(available);
+        }
+    }
+
+    /// Shows the trial entry in every card's menu while the diagnostic log
+    /// is on.
+    pub fn set_trials_shown(&self, shown: bool) {
+        self.trials_shown.set(shown);
+        for card in self.cards.borrow().values() {
+            card.trial.set_visible(shown);
         }
     }
 

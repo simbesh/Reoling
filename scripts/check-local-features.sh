@@ -16,6 +16,7 @@ reoling_case=0
 for reoling_test in \
     ui::zoom_picture::tests::widget_renders_and_resets \
     ui::sidebar::status_tests::live_icons_follow_channels_and_connection_lifetimes \
+    ui::multi_view::tests::selected_tile_trials_cancel_on_selection_and_stop \
     ui::multi_view::tests::layout_controls_save_restore_and_clear_only_one_tile \
     ui::multi_view::tests::panned_releases_move_only_to_another_layout_tile \
     ui::multi_view::tests::quality_handoff_keeps_live_video_until_replacement_is_drawable \

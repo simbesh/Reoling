@@ -14,9 +14,23 @@ tag preserves the complete source before reorganising its commits.
 
 ## Local feature inventory
 
-The branch was rebuilt on upstream `02904e8` after zoom PR #2 merged.
-The source after the nine feature commits is identical to the saved local
-build. Each commit includes its feature description.
+The original local feature series was built on upstream `02904e8` after
+zoom PR #2 merged. On 2026-12-05 it was integrated with upstream `c5e550e`
+(Reoling 1.0.7, including the latest keyring and Mint-Y fixes).
+
+Upstream rewrote its entire history. This integration uses `02904e8` as
+the three-way content baseline and records the real `origin/main` head as
+the merge's second parent. Future upstream updates can merge normally.
+The local `main` branch now tracks that rewritten upstream history.
+
+Recovery points:
+
+- `local-before-upstream-1.0.7-2026-12-05`: all local work immediately before
+  integration, including the previously uncommitted playback changes.
+- `upstream-before-history-rewrite-2026-12-05`: the previous upstream baseline.
+
+The feature commits below remain in history. The older event-badge UI was
+subsequently replaced by the carousel; event-band clicks retain the lead-in.
 
 | Commit | Feature | Main code |
 | --- | --- | --- |
@@ -29,6 +43,16 @@ build. Each commit includes its feature description.
 | `aad323f` | Main-quality playback at the latest event or recording | `playback_page.rs`, `playback_timeline.rs` |
 | `f3cbb0a` | Recording metadata fallback for unsupported event searches | `client/replay.rs`, `client.rs`, recording fixtures |
 | `fd73423` | Combine coincident detection types while preserving filtered timings | `playback_page.rs` |
+| `37a3d72` | Event-thumbnail carousel, clip scrubbing, video play/pause, compact volume controls, pan/drop behavior, focus-aware live timeouts, download fixes | playback UI, `event_thumbnails.rs`, `clip_scrubber.rs`, `volume_control.rs`, client and transport |
+
+The integration retains upstream's UID verification and LAN/VPN connection
+race for tile streams and thumbnail sessions. Camera-setting reads and writes
+use the selected tile's connection, including numbered replies and save results.
+Diagnostic live-request trials are offered for the selected refused tile;
+selection changes, Stop, leaving Live View and disabling diagnostics cancel
+them. Missing-codec errors stay visible, and the stream selector remains usable
+after failure. A warmed pipeline handoff transfers its error watch and keeps
+zoom/pan while reconnecting the paintable's redraw handlers.
 
 The commits have dependencies. For example, playback badges reuse the
 live-detection icon drawing, and the unified live workspace extends the
@@ -68,8 +92,12 @@ git diff --stat main...local-features
 To back up the branches to the fork after validation:
 
 ```bash
-git push fork main:main local-features:local-features
+git push fork local-features:local-features
 ```
+
+The fork's remote `main` still preserves the old upstream history. Do not
+force-push it during a routine update. The local `main` follows the rewritten
+upstream; `fork/local-features` is the complete maintained build.
 
 ## Prepare an upstream contribution
 
@@ -82,7 +110,7 @@ through `main` and reconcile any overlapping local changes.
 ## Validate and run
 
 `scripts/check-local-features.sh` runs the normal release-mode suite and
-eight existing GTK checks, each in its own process and temporary config
+twelve GTK checks, each in its own process and temporary config
 and data directories. It requires a GTK display, ffmpeg and the GTK
 GStreamer sink. The local build uses `target/gst-gtk4`; see the main README
 for building dependencies. A larger Rust test-thread stack avoids the

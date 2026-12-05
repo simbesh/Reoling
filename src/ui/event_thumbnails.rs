@@ -1,5 +1,5 @@
 //! Serial, cancellable thumbnail reads on their own device connection.
-use super::bridge::{ConnectTarget, DeviceEvent, UidTransport};
+use super::bridge::{ConnectTarget, DeviceEvent};
 use super::playback_driver::PlaybackEvent;
 use gstreamer::prelude::*;
 use reoling::{
@@ -22,7 +22,7 @@ pub fn spawn(
     target: ConnectTarget,
     username: String,
     password: String,
-    transport: UidTransport,
+    saved: Option<std::net::Ipv4Addr>,
     tx: async_channel::Sender<DeviceEvent>,
 ) -> tokio::sync::watch::Sender<Option<Request>> {
     let (sender, mut requests) = tokio::sync::watch::channel::<Option<Request>>(None);
@@ -39,7 +39,7 @@ pub fn spawn(
                         &target,
                         &username,
                         &password,
-                        transport,
+                        saved,
                         &request,
                         &tx,
                         &mut requests,
@@ -65,18 +65,19 @@ async fn load(
     target: &ConnectTarget,
     username: &str,
     password: &str,
-    transport: UidTransport,
+    saved: Option<std::net::Ipv4Addr>,
     request: &Request,
     tx: &async_channel::Sender<DeviceEvent>,
     requests: &mut tokio::sync::watch::Receiver<Option<Request>>,
 ) -> bool {
     let connecting = async {
         match target {
-            ConnectTarget::Uid(uid) => match transport {
-                UidTransport::Udp => ReolinkClient::connect_by_uid(uid).await,
-                UidTransport::PreferTcp => ReolinkClient::connect_by_uid_prefer_tcp(uid).await,
+            ConnectTarget::Uid(uid) => ReolinkClient::connect_and_login_by_uid(uid, username, password, saved).await.client,
+            ConnectTarget::Ip { addr, port } => {
+                let mut client = ReolinkClient::connect_by_ip(*addr, *port).await?;
+                client.login(username, password).await?;
+                Ok(client)
             },
-            ConnectTarget::Ip { addr, port } => ReolinkClient::connect_by_ip(*addr, *port).await,
         }
     };
     let connected = tokio::select! {
@@ -91,7 +92,6 @@ async fn load(
         }
     };
     let setup = async {
-        client.login(username, password).await?;
         client
             .wait_for_channel_uid(request.channel, Duration::from_secs(3))
             .await;

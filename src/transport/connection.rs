@@ -14,7 +14,7 @@ use tokio::net::{TcpStream, UdpSocket};
 /// `1350` (the MTU the P2P register/relay handshake actually negotiates —
 /// see `M2C_Q_R`'s `mtu` field) minus the 20-byte `UdpData` header. Real
 /// hardware Wireshark capture of the official Windows client 2026-09-16
-/// (`.plans/reoling-baichuan-p2p-audit-2026-09-16.md`) confirms 1330 is
+/// confirms 1330 is
 /// what it actually sends per fragment; this file previously used 1300, a
 /// plausible-looking number that was never checked against real traffic.
 const MAX_FRAGMENT_SIZE: usize = 1330;
@@ -191,8 +191,8 @@ fn build_ack_payload(next_expected: u32, out_of_order: &BTreeMap<u32, Vec<u8>>) 
 /// `received_bytes_per_sec` field (`UdpAck::received_bytes_per_sec`).
 ///
 /// **This field is not a latency.** A 2026-09-20 capture of the official
-/// Windows client streaming the main profile (`/tmp/official-main.pcap`,
-/// 79s) shows it is the *payload bytes per second the client received*
+/// Windows client streaming the main profile
+/// (79s) shows it is the *payload bytes per second the client received*
 /// over the previous whole second, refreshed once a second: at t=26.38s
 /// the ack field was 1077307, and the `UdpData` payload received in the
 /// preceding second was exactly 1077307 bytes (the two match to the byte
@@ -247,6 +247,17 @@ impl RateMeter {
 struct UdpSendState {
     send_packet_id: u32,
     sent: BTreeMap<u32, UdpData>,
+    counts: SentData,
+}
+
+/// The BC data a UDP connection sent its peer, as `C2R_DISC`'s `send` reports it: data packets and their payload
+/// bytes, retransmissions included, and the retransmitted part of each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SentData {
+    pub copies: i64,
+    pub resent: i64,
+    pub bytes: i64,
+    pub resent_bytes: i64,
 }
 
 /// The two ways a `BcConnection` can actually be talking to a device.
@@ -293,6 +304,10 @@ pub struct BcConnection {
     // stream — see `read_bc`'s own doc comment for why this matters for
     // decryption of the chunks that follow.
     bin_mode: HashSet<u16>,
+    /// When `recv_bc` last returned a message, whichever reader asked (or
+    /// when the connection was made). BCUDP acks and discovery packets
+    /// leave it alone. See `last_received`.
+    last_received: tokio::time::Instant,
 }
 
 impl BcConnection {
@@ -300,6 +315,7 @@ impl BcConnection {
         let send_state = Arc::new(tokio::sync::Mutex::new(UdpSendState {
             send_packet_id: 0,
             sent: BTreeMap::new(),
+            counts: SentData::default(),
         }));
         let (tx, rx) = tokio::sync::mpsc::channel(RX_CHANNEL_CAPACITY);
         let replay_buffering = Arc::new(std::sync::atomic::AtomicU8::new(Buffering::Live as u8));
@@ -314,6 +330,7 @@ impl BcConnection {
             socket: Socket::Udp { socket, peer, send_state, rx, rx_task, replay_buffering },
             reassembly: Vec::new(),
             bin_mode: HashSet::new(),
+            last_received: tokio::time::Instant::now(),
         }
     }
 
@@ -380,6 +397,14 @@ impl BcConnection {
         }
     }
 
+    /// What this connection has sent its peer so far (`SentData`); nothing on TCP.
+    pub async fn sent_data(&self) -> SentData {
+        match &self.socket {
+            Socket::Udp { send_state, .. } => send_state.lock().await.counts,
+            Socket::Tcp { .. } => SentData::default(),
+        }
+    }
+
     /// The login nonce delivered during the relay handshake, if any — see
     /// [`PeerHandle::nonce`]. Always `None` on a direct TCP connection —
     /// that path has no P2P handshake to carry one; `login()` falls back
@@ -415,6 +440,7 @@ impl BcConnection {
             socket: Socket::Tcp { stream },
             reassembly: Vec::new(),
             bin_mode: HashSet::new(),
+            last_received: tokio::time::Instant::now(),
         }
     }
 
@@ -454,6 +480,15 @@ impl BcConnection {
     }
 
     pub async fn send_bc(&mut self, bc: &Bc, enc: &EncryptionProtocol) -> crate::Result<()> {
+        // A request number comes round again once the client's count has
+        // (see `ReolinkClient::next_msg_num`): what an earlier stream under
+        // it (live video, an image) left marked binary is stale by then, and
+        // the answer to this message is decrypted like any other. Until then
+        // this finds nothing: for the ids kept in `bin_mode` (live video,
+        // images) the device sends binary data only under the number of the
+        // request that asked for it, and in our captures nothing goes out
+        // again under such a number.
+        self.bin_mode.remove(&bc.meta.msg_num);
         let bytes = write_bc(bc, enc);
         match &mut self.socket {
             Socket::Udp { socket, peer, send_state, .. } => {
@@ -472,6 +507,8 @@ impl BcConnection {
                     // Kept until acked (see `udp_rx_task`'s handling of
                     // incoming `BcUdp::Ack`) so its `resend_tick` can
                     // retransmit it if the camera never confirms receipt.
+                    state.counts.copies += 1;
+                    state.counts.bytes += packet.payload.len() as i64;
                     state.sent.insert(packet.packet_id, packet);
                     state.send_packet_id += 1;
                 }
@@ -488,12 +525,23 @@ impl BcConnection {
         // A message already fully reassembled from a previous call?
         if let Some((bc, used)) = read_bc(&self.reassembly, enc, &mut self.bin_mode)? {
             self.reassembly.drain(..used);
+            self.last_received = tokio::time::Instant::now();
             return Ok(bc);
         }
 
-        tokio::time::timeout(RECV_TIMEOUT, self.recv_bc_loop(enc))
+        let bc = tokio::time::timeout(RECV_TIMEOUT, self.recv_bc_loop(enc))
             .await
-            .map_err(|_| Error::ReplyTimeout)?
+            .map_err(|_| Error::ReplyTimeout)??;
+        self.last_received = tokio::time::Instant::now();
+        Ok(bc)
+    }
+
+    /// When `recv_bc` last returned a message, whichever task was reading
+    /// (live video's reader included), or when the connection was made if
+    /// none has come yet. What keeps an idle session open is measured from
+    /// it (see `ReolinkClient::wait_for_pushes`).
+    pub(crate) fn last_received(&self) -> tokio::time::Instant {
+        self.last_received
     }
 
     async fn recv_bc_loop(&mut self, enc: &EncryptionProtocol) -> crate::Result<Bc> {
@@ -585,8 +633,7 @@ impl Drop for BcConnection {
 /// decoupled from the consumer via `tx` instead of being driven by the
 /// consumer's own `recv_bc()` calls.
 ///
-/// **Why this exists** (found 2026-09-16: `.plans/reoling-baichuan-p2p-audit-2026-09-16.md`
-/// sections 32-33). The previous design ran this same logic inline inside
+/// **Why this exists** (found 2026-09-16). The previous design ran this same logic inline inside
 /// what was then `recv_bc_loop_udp`, called synchronously by the consumer
 /// once per `Bc` message it wanted. Between calls — while the consumer was busy parsing
 /// `BcMedia`, feeding GStreamer's `appsrc`, or otherwise processing the
@@ -796,7 +843,17 @@ async fn udp_rx_task(
                 // Snapshot-then-send rather than holding the lock across
                 // every send_to: resending is best-effort and shouldn't
                 // block send_bc's own lock acquisition for the whole batch.
-                let packets: Vec<UdpData> = send_state.lock().await.sent.values().cloned().collect();
+                let packets: Vec<UdpData> = {
+                    let mut state = send_state.lock().await;
+                    let packets: Vec<UdpData> = state.sent.values().cloned().collect();
+                    let copies = packets.len() as i64;
+                    let bytes: i64 = packets.iter().map(|p| p.payload.len() as i64).sum();
+                    state.counts.copies += copies;
+                    state.counts.resent += copies;
+                    state.counts.bytes += bytes;
+                    state.counts.resent_bytes += bytes;
+                    packets
+                };
                 for packet in packets {
                     if socket.send_to(&write_bcudp(&BcUdp::Data(packet)), peer.addr).await.is_err() {
                         return;
@@ -967,6 +1024,61 @@ mod tests {
         assert_eq!(received, bc);
     }
 
+    /// Live video's binary mode stays with its number, whatever goes out
+    /// under other numbers, until a message goes out under that number
+    /// again, as it does once the client's count has come round: the answer
+    /// to that message is decrypted, not passed on as stream bytes.
+    #[tokio::test]
+    async fn a_number_sent_under_again_is_no_longer_binary() {
+        use crate::protocol::bc::xml::Extension;
+        let socket_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let socket_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = socket_a.local_addr().unwrap();
+        let addr_b = socket_b.local_addr().unwrap();
+        let mut client = BcConnection::new(
+            socket_a,
+            PeerHandle { addr: addr_b, local_connection_id: 1, remote_connection_id: 2, nonce: None, is_direct: false },
+        );
+        let mut device = BcConnection::new(
+            socket_b,
+            PeerHandle { addr: addr_a, local_connection_id: 2, remote_connection_id: 1, nonce: None, is_direct: false },
+        );
+        let enc = EncryptionProtocol::BcEncrypt;
+        let message = |msg_id: u32, extension: Option<Extension>, payload: &[u8]| Bc {
+            meta: BcMeta { msg_id, channel_id: 0, stream_type: 0, msg_num: 7, response_code: 200, class: 0x0000 },
+            body: BcBody::Modern(ModernMsg {
+                extension_xml: extension.map(|e| e.to_bytes()),
+                payload: Some(payload.to_vec()),
+            }),
+        };
+        let request = |msg_num: u16| Bc {
+            meta: BcMeta { msg_id: 56, channel_id: 0, stream_type: 0, msg_num, response_code: 0, class: 0x6414 },
+            body: BcBody::Modern(ModernMsg { extension_xml: None, payload: None }),
+        };
+        let payload_of = |bc: Bc| match bc.body {
+            BcBody::Modern(ModernMsg { payload: Some(payload), .. }) => payload,
+            other => panic!("no payload: {other:?}"),
+        };
+        let binary = Extension { version: "1.1".to_string(), binary_data: Some(1), ..Default::default() };
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n</body>\n";
+
+        device.send_bc(&message(MSG_ID_VIDEO, Some(binary), &[1, 2, 3, 4]), &enc).await.unwrap();
+        client.recv_bc(&enc).await.unwrap();
+        // A later message of the stream, with no Extension: passed on as it came.
+        device.send_bc(&message(MSG_ID_VIDEO, None, xml), &enc).await.unwrap();
+        assert_eq!(payload_of(client.recv_bc(&enc).await.unwrap()), enc.encrypt(0, xml));
+        // A request under another number leaves the stream as it is.
+        client.send_bc(&request(8), &enc).await.unwrap();
+        assert_eq!(device.recv_bc(&enc).await.unwrap(), request(8));
+        device.send_bc(&message(MSG_ID_VIDEO, None, xml), &enc).await.unwrap();
+        assert_eq!(payload_of(client.recv_bc(&enc).await.unwrap()), enc.encrypt(0, xml));
+
+        client.send_bc(&request(7), &enc).await.unwrap();
+        assert_eq!(device.recv_bc(&enc).await.unwrap(), request(7));
+        device.send_bc(&message(56, None, xml), &enc).await.unwrap();
+        assert_eq!(payload_of(client.recv_bc(&enc).await.unwrap()), xml.to_vec());
+    }
+
     fn login_bc(msg_num: u16, payload: Vec<u8>) -> Bc {
         Bc {
             meta: BcMeta {
@@ -982,7 +1094,7 @@ mod tests {
     }
 
     /// Regression test for the consumer-driven-recv architecture gap found
-    /// via the 2026-09-16 audit: before `udp_rx_task` existed, nothing read
+    /// on 2026-09-16: before `udp_rx_task` existed, nothing read
     /// the socket in the gap between one `recv_bc()` call returning and the
     /// next one starting. Sends three messages back-to-back with no
     /// `recv_bc()` call in between, waits well past the point where the

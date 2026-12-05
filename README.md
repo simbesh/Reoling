@@ -1,13 +1,10 @@
 # <img src="data/icons/hicolor/512x512/apps/de.dersobi.reoling.png" width="64" valign="middle"> **Reoling**  
 
-An unofficial client for Reolink® devices — cameras, NVRs, and Home Hubs —
-that connects over Reolink's proprietary "Baichuan" P2P protocol using only
-a device's UID (no manual IP/port configuration, no cloud account required).
+An unofficial client for Reolink® devices — cameras, NVRs, and Home Hubs — that connects over Reolink's proprietary "Baichuan" P2P protocol using only a device's UID (no manual IP/port configuration, no cloud account required).
 
 **Website: <https://reoling.eu>**
 
-Reoling is not affiliated with, endorsed by, or sponsored by Reolink.
-"Reolink" is a trademark of its respective owner.
+Reoling is not affiliated with, endorsed by, or sponsored by Reolink. "Reolink" is a trademark of its respective owner.
 
 ## Local features
 
@@ -156,229 +153,82 @@ The same events with the Person filter:
   <img src="docs/screenshots/download-settings.png" alt="Client Settings, Download Settings" width="49%">
 </p>
 
-More on <https://reoling.eu>.
-
 ## Status
 
-Version **1.0.1**, with installable packages since 1.0.0 (see
-[Installation](#installation)). Login, live video, PTZ and the camera
-controls, the camera and device settings pages, and playback with sound,
-event bars and downloads work end to end on real hardware — a Home Hub,
-an NVR and their cameras — over UDP/P2P only: Reoling races the device's
-local, NAT-mapped and relay addresses at the same time and uses whichever
-answers first.
+Version **1.0.7**, with installable packages since 1.0.0 (see [Installation](#installation)). Login, live video, PTZ, the camera and device settings pages, and playback with sound, events and downloads work end to end on a real Home Hub, two NVRs, their cameras and two cameras on their own. A device added by UID is reached over whichever path logs in first: directly on the local network (TCP or UDP), at the address saved for it, or over P2P (local, NAT-mapped or relay address). Before a path is used, the device has to report the UID it was added with.
 
 **What the app does today**
 
-- Devices: add by UID or IP; every saved device connects at start and shows
-  *Connected* / *Not connected*; one password per device, kept in the desktop
-  keyring; the device's own name, channels (with their names) and the streams
-  each channel offers (main / extern / sub) are read from the device.
-- Live detection icons in the device list: overlapping dots for motion, a
-  runner for a person, a car for a vehicle, a paw for pets/animals and a
-  crying baby for cry detection. Icons follow the camera's alarm messages
-  in Live View; availability depends on the camera and its
-  detection settings. Brief events remain visible for two seconds, and
-  connection loss clears them. Hub/NVR headers summarise their channels.
-- Live view: click a device or one of its channels to load it into the selected
-  tile. The single-camera layout defaults to Main stream; fullscreen has a
-  control bar that slides in;
-  a latency setting (Low / Balanced / Smooth) trades reaction time for
-  smoothness over a poor connection.
-- Digital video zoom in live view and playback: scroll up over the picture
-  to zoom in at the pointer, and down to zoom out, up to 16×. Left-click and
-  drag to pan while zoomed in; middle-click restores the whole picture.
-  Zoom stays when resizing or entering
-  fullscreen or changing live stream quality, and resets when switching
-  cameras. It respects Stretch Mode;
-  snapshots and recordings still contain the full frame.
-- Sound: the stream's audio with a volume control; Talk (microphone to the
-  camera, ADPCM).
-- Live layouts: choose 1×1, 2×2, 3×3, a large tile with five smaller tiles,
-  or a large tile with seven smaller tiles from the Live View toolbar.
-  Layout configuration and named presets are in the adjacent menu.
-  New grid layouts fill with available cameras in sidebar order.
-  Changing layouts or loading presets keeps matching cameras streaming,
-  including 1×1, with their current quality and zoom. Only added cameras
-  start a new stream; cameras left out of the new layout stop.
-  Drag cameras onto tiles to replace them, or drag between tiles to swap.
-  Click a tile to select it: its blue border identifies the camera controlled
-  by the shared toolbar, and only that tile's audio plays. The top-left tile
-  starts selected. Snapshot, recording, stream quality, Stop/Play, camera
-  controls and channel navigation apply to that selection.
-  Hover a tile for its Main/Sub toggle and clear button. In large/small
-  layouts, moving into the large tile selects Main and into a small tile
-  selects Sub. Equal-size layouts preserve quality during swaps. Quality
-  changes keep the existing video visible until the replacement is ready,
-  preserving zoom and pan when the new stream takes over.
-  The selected layout and camera order resume on startup, stored in
-  `~/.config/reoling/layouts.ini`. Named presets are separate for each layout;
-  saving an existing name replaces it. Leaving Live View stops live streams.
-  Simultaneous-view capacity depends on the camera or NVR's connection limits.
-- Playback (the tab beside Live View): recorded video per camera of a Home
-  Hub or NVR, or of a camera added on its own, picked in the sidebar. A
-  month calendar marks the days with recordings; the day timeline shows
-  them as bands and seeks with a click or the arrow keys (10 s, 60 s with
-  Shift), zooms with the wheel or `+`/`-` (Home shows the whole day again)
-  and pans with a drag. Play/pause, speeds from 0.25× to 16×, main or sub
-  stream, and playback goes on into the next recording by itself. At 1×
-  the recording's sound plays in sync with the picture, at the volume set
-  for live view; the other speeds are silent. The camera's detections
-  are drawn as event bars over the recordings on the day timeline (the
-  tooltip names them). Cameras that refuse event searches use the detection
-  types attached to recordings instead; these markers cover the full clip,
-  including pre/post-recording time. Overlapping detection types starting
-  within two seconds share one marker; filtering preserves the original
-  timings for the chosen detection type. Raised icon badges connect to each event's time;
-  nearby badges spread out, and numbered groups open an event chooser when
-  the row is full. Click an event badge or band to play from five
-  seconds before the event, clamped to midnight and available footage;
-  click the recording band below it to seek to an exact time. A detection
-  filter narrows events to any motion,
-  person, vehicle, animal, package or line crossing / zone, and
-  previous/next-event buttons jump between them. It runs over the same
-  UDP P2P connection as live video, which pauses while the tab is open
-  and comes back as it was. A Download button saves a chosen time range —
-  a start, a length from 30 s to 15 min or the whole recording, main or
-  sub stream — as an MP4 with the recording's sound into the recordings
-  folder (another folder can be picked there and is remembered); a range
-  that crosses into the next recording comes out as one file. The file is
-  named after the device, camera, start and length, its range is marked
-  on the timeline, and progress shows under the controls with Cancel and
-  "Open folder"; the download runs on if the page moves to another day or
-  device. While a device downloads, its playback and live video wait.
-- Camera controls, shown per channel from what the camera reports: siren,
-  spotlight, and — in a separate "Camera control" window, independent of the
-  main window — pan/tilt (hold a direction to move) and zoom/focus on its
-  main page (read back from the camera after every change, since zooming
-  makes it autofocus); Monitor Point and Preset Points are their own pages,
-  reached from there and left with "back". Monitor Point: a saved home
-  position with its own thumbnail (click it to refresh — a point saved
-  from Reoling has none until this is pressed once), Auto Return on/off
-  and its timeout in 1-second steps, "Return to Monitor Point", "Reset
-  Monitor Point" to save the current position. Presets: a
-  thumbnail card per preset (or a plain list, via the toggle), a click
-  anywhere on it moves the camera there, Edit (name and picture; click the
-  picture to refresh it) and Delete beside it, "refresh all" and "add" on
-  top. Every opening of the page re-reads all pictures from the camera,
-  one at a time (it breaks on overlapping image requests). Calibration
-  disables the panel with a spinner while it
-  runs — all confirmed working against real hardware.
-- Camera settings (the gear button beside Camera control): the camera's
-  product picture, model and firmware, and its video encoding per stream.
-  Clear (main) and Fluent (sub) can be changed: resolution, frame rate,
-  bitrate and I-frame interval, offered only as the camera itself allows;
-  the live picture restarts with the new settings. Balanced (extern) is
-  shown as it is. Beside Encoding, read-only tabs show what else the
-  camera tells about itself, with the values as the camera reports them:
-  Info (model, firmware, UID), Image (brightness, contrast, saturation,
-  sharpness, hue, corridor mode, day and night switching, the advanced
-  picture settings), Display (date, time and camera name on the picture,
-  the watermark), Detection (motion sensitivity and alarm delay, smart
-  detection types and object sizes, auto tracking), Light & sound
-  (status LED, infrared lights, the spotlight and its schedule, siren
-  triggers, sound), Schedules (the weekly recording, email, push, FTP
-  and siren schedules, drawn as grids) and Network (address mode, IP,
-  mask, gateway, MAC, DNS). Rows a model does not have — binning, auto
-  tracking, a status LED, "Pet" instead of "Animal" — are left out, as
-  the camera's own ability table says. Reload reads a tab again; the
-  tabs are read while the camera's live video runs (press Play first if
-  it is stopped) and wait while a download holds the connection. Product
-  pictures come from Reolink's own site and are cached; until one loads,
-  or for a model without one, a drawing of the device kind (camera, NVR,
-  Home Hub) stands in.
-- Device settings ("Device settings…" in the card menu of a connected Home
-  Hub or NVR): the device's own window, read-only, one tab each. Info
-  (model, firmware, UID), Storage (each drive's size and fill level, what
-  happens when it is full, recording encryption), Network (address, the
-  service ports — HTTP, HTTPS, RTSP, RTMP, ONVIF, UPnP —, DDNS, NTP and,
-  on a Hub, the Wi-Fi it offers its cameras), Time (time zone, clock,
-  date and time format, daylight saving, NTP), Light & sound on a Hub
-  (status LED, notification and alarm volume, alarm pause) or Alerts on
-  an NVR (recording, email, push and buzzer per camera), Users (the
-  accounts, shared access, login lockout) and Maintenance (auto reboot).
-  A tab is read when it is first shown and again on Reload; while a
-  download holds the connection it says so and reads once that is over.
-- Snapshot (PNG in `~/Pictures/Reoling`) and recording (MKV in
-  `~/Videos/Reoling`, where Playback's downloads go too).
-- Settings (the "Client Settings" window):
-  System Settings (General, Live View & Playback, Alarm), Download Settings,
-  Local Record and About. Working: Run at Startup (an XDG autostart entry),
-  Theme, System Status (versions, the hardware decoders and the decoders in
-  use), Auto Live View, Stretch Mode, decoding (Auto with the integrated or
-  the dedicated GPU first / Hardware — with the decoder to use if there are
-  several — / Software), latency, and the folders for screenshots and
-  recordings. The window's rows Reoling cannot act on yet (client
-  update, add devices automatically, lockscreen password, date format,
-  language, detection overlays, scrollview time, alarm beep, temporary and
-  download folders, local record) are shown greyed out. Colours are the
-  active theme's.
+- Devices: add by UID or IP, or pick one of the devices found on the local network; each connects at start, with its own name, channels and streams; one password per device, in the desktop keyring.
+- Diagnostic Log (Settings, or `reoling --diagnostics`): a connection and video log with UIDs, addresses and names masked, to attach to an issue; see [the guide](docs/DIAGNOSTIC-LOG.md).
+- Live view with saved multi-camera layouts, selected-camera controls, stream-preserving swaps, and Main quality by default in the single-camera layout.
+- Digital zoom in live view and playback: the wheel zooms at the pointer up to 16×, a left drag pans, a middle click shows the whole picture.
+- Sound with a volume control, and Talk from the computer's microphone to the camera.
+- Playback per camera: a month calendar, a day timeline to seek and zoom, speeds from 0.25× to 16×, main or sub stream, sound at 1×.
+- Events: live detection icons, a playback thumbnail carousel, clip scrubbing, detection filters, and recording-metadata fallback. See the local feature descriptions above.
+- Downloads of a time range, up to 15 min or the whole recording, as an MP4 with sound; the device's live video and playback wait meanwhile.
+- Camera controls, as each camera reports them: siren, spotlight, and a Camera control window for pan/tilt, zoom/focus and calibration.
+- Monitor Point (a home position with Auto Return) and Preset Points, with pictures; go to, add, edit and delete the presets.
+- Camera settings: main and sub stream Encoding (resolution, frame rate, bitrate, I-frame interval) can be changed; the other tabs are shown.
+- Save and Revert on a Home Hub's cameras for a few Display, Image and Light & sound rows (E1 Outdoor PoE) and noise reduction (RLC-1224A).
+- Device settings of a Home Hub, an NVR or a camera on its own, read-only: info, storage, network, time, sound or alerts (Home Hub and NVR), users and maintenance.
+- Snapshot (PNG in `~/Pictures/Reoling`) and recording (MKV in `~/Videos/Reoling`, where downloads go too).
+- Client Settings: run at startup, the theme (Auto, Light or Dark), Auto Live View, Stretch Mode, System Status, snapshot and recording folders.
+- Decoding: Auto tries the integrated GPU first (or the dedicated one), then software; Hardware or Software can be set instead.
+
+Each of these in full: [docs/FEATURES.md](docs/FEATURES.md).
 
 **Not done yet**
 
-- Changing the settings on the new pages: only Encoding is editable; the
-  camera and device pages are read-only.
-- Playback of several cameras at once (one camera per page today), and
-  thumbnails: the device list and the recordings show names and times,
-  no pictures.
-- Optical zoom on cameras behind an NVR's sub-channel numbering.
-- Playback: one download at a time per device, and the device's playback
-  and live video wait while it runs; no download of several cameras or of
-  a whole day at once.
-- PTZ calibration has no separate "finished" signal from the camera — the
-  app only knows the request was accepted.
-- Deleting a PTZ preset sends `delPos` (this project's best guess when it
-  was first written, matched only against message counts in a capture; now
-  confirmed working against a real camera).
-- Talk has been built from this project's packet captures but is the least
-  tested part.
-- Presets saved by an older Reoling (before 0.1.13) have no picture until
-  one is taken in their Edit dialog.
+- Changing settings beyond Encoding and the Home Hub camera rows above.
+- The camera's own optical zoom behind an NVR's sub-channel numbering.
+- Several cameras on one Playback page; device-list thumbnails.
+- One download at a time per device; no multi-camera or whole-day batch.
+- Presets saved before 0.1.13 have no picture until one is taken in Edit.
+- Talk is the least tested part; PTZ calibration has no "finished" signal.
 
 **Version history**
 
-- 1.0.1 — `reoling_1.0.1-1_amd64.deb` and `Reoling-1.0.1-x86_64.AppImage`,
-  built as 1.0.0's were.
-  - AppImage: it runs on the system's GTK 4 and GStreamer where they are
-    at least as new as its own (GTK 4.14, GStreamer 1.24), so a desktop
-    theme written for a newer GTK renders in full (on newer Ubuntu
-    releases this brings back the Playback calendar's marks for the days
-    with recordings), and on its own copies otherwise; a line on stderr
-    names the choice, and `REOLING_GTK_STACK=host` or `bundled` forces
-    it. On a system with libva but without libva-x11 the software decoders
-    and AAC sound work too: the AppImage brings the libva libraries the
-    system lacks.
-  - Decoding: Auto prefers the integrated GPU's hardware decoder over a
-    dedicated card's (1.0.0 took the one GStreamer ranked first, NVDEC
-    over VA-API), then software; a second Auto mode, "Auto (dedicated GPU
-    first)", prefers the card; an Auto stored by 1.0.0 is the first. System
-    Status shows the kind of GPU each hardware decoder runs on, where it
-    is known, and the decoders the latest live and recorded streams
-    started with.
-  - Starting Reoling while it runs brings its open window to the front
-    instead of logging in to every device a second time.
-  - A device refusing a login for another reason than a wrong password
-    no longer makes Reoling forget the saved password, and neither does
-    a mistyped password or user name in the login dialog.
-  - With Theme set to Auto, the theme is loaded once at start instead of
-    three times.
+- 1.0.7 — after a login the device has to report the UID it was added with before the connection is used. Reoling remembers where a device is on the network and tries that address directly at every start, so a device behind a VPN connects without the relay; on the local network the login then goes only to that address, and a warning asks when another address answers and nothing else connects. "Device settings…" is offered for a camera on its own, and "Remove device" asks first.
 
-The full history, with the date of every version, is in
-[CHANGELOG.md](CHANGELOG.md).
+The full history, with the date of every version, is in [CHANGELOG.md](CHANGELOG.md).
+
+## Tested devices
+
+Reoling is built and tested on a Home Hub Pro, two RLN36 NVRs and the cameras on them, and on two test cameras on their own. The Hub and the NVRs are added by UID and reached over UDP/P2P: the Hub on its local network and through the relay, the two NVRs through the relay only. The two test cameras are added by UID or by address and reached directly on the local network, or through the relay from another network. [HARDWARE.md](HARDWARE.md) lists the hardware of my setup and what users have confirmed.
+
+| Device | What | Model | Hardware | Firmware |
+|---|---|---|---|---|
+| Home Hub Pro | the Hub itself | [Reolink Home Hub Pro](https://link.amazon/B0iggw0qc) | BASE_WENNT3NA5 | v3.3.0.605 |
+| Home Hub Pro | 2 cameras | [E1 Outdoor PoE](https://link.amazon/B0arDICa7) | IPC_560SD88MP | v3.1.0.5223 |
+| Home Hub Pro | 1 camera | [RLC-1224A](https://link.amazon/B058sZruw) | IPC_NT18NA612MP | v3.2.0.6011 |
+| RLN36 NVR (1) | the NVR itself | [RLN36](https://link.amazon/B0hJI7fXi) | N5MB01 | v3.6.5.597 |
+| RLN36 NVR (1) | 9 cameras | [RLC-1224A](https://link.amazon/B058sZruw) | IPC_523D8128M12MP | v3.1.0.2174 |
+| RLN36 NVR (1) | 3 cameras | [RLC-820A](https://link.amazon/B056vgdbJ) | IPC_56064M8MP | v3.1.0.2368 |
+| RLN36 NVR (1) | 1 camera | [E1 Outdoor PoE](https://link.amazon/B0arDICa7) | IPC_560SD88MP | v3.1.0.2448 |
+| RLN36 NVR (1) | 1 camera | P334 | IPC_NT2NA48MP | v3.1.0.4666 |
+| RLN36 NVR (2) | the NVR itself | [RLN36](https://link.amazon/B0hJI7fXi) | N5MB01 | v3.5.0.329 |
+| RLN36 NVR (2) | 1 camera | [Reolink Duo 2 PoE](https://link.amazon/B05b3v0Hf) | IPC_529B17B8MP | v3.0.0.1889 |
+| RLN36 NVR (2) | 1 camera | [RLC-1224A](https://link.amazon/B058sZruw) | IPC_523D8128M12MP | v3.1.0.2174 |
+| RLN36 NVR (2) | 5 cameras | [RLC-820A](https://link.amazon/B056vgdbJ) | IPC_56064M8MP | v3.1.0.1782 |
+| RLN36 NVR (2) | 1 camera | P330 | IPC_NT2NA48MP | v3.1.0.4054 |
+| RLC-520A (test) | the camera itself | [RLC-520A](https://link.amazon/B0aMs3AqY) | IPC_MS4NA45MP | v3.2.0.5180 |
+| RLC-1224A (test) | the camera itself | [RLC-1224A](https://link.amazon/B058sZruw) | IPC_NT19NA412MP | v3.2.0.6389 |
+
+Live view is tested on all three of the Hub's cameras, on the first NVR's RLC-1224A, on the second NVR's Reolink Duo 2 PoE and P330 (main and sub stream, and the P330's extern stream) and on the main and sub stream of one of its RLC-820A, with a switch from the main stream back to the sub stream. Playback, downloads and the settings pages are tested on cameras of the Hub and the first NVR: the Hub's E1 Outdoor PoE and RLC-1224A, the first NVR's RLC-1224A and P334, and the encoding settings also on the first NVR's E1 Outdoor PoE. On the second NVR, the camera settings window was opened on all eight cameras without changing anything (the Info page on all of them, the Display page on the P330); Playback does not list its recordings yet, although the NVR answers the searches. PTZ is tested on the Hub's E1 Outdoor PoE cameras. The first NVR's RLC-820A cameras have no individual tests recorded. None of these cameras runs on a battery, so we have not tested battery or 4G cameras ourselves.
+
+**Reported by users**
+
+- Works: RLC-823S1, on Reoling 1.0.1 ([issue #3](https://github.com/derSobi/Reoling/issues/3)).
+- Not working yet: Reolink Go (1st generation, firmware v1.0.213.00) connects and accepts the login, but refuses the live view request for the sub stream with code 400 ([issue #3](https://github.com/derSobi/Reoling/issues/3)).
+
+Other Reolink models may work too, but are untested. If you try one, please open an [issue](https://github.com/derSobi/Reoling/issues) with the model, its firmware and what works or fails (no UID or password).
 
 ## How it works
 
-Reoling implements the Baichuan protocol from scratch, in Rust, based on
-observed wire behavior (see [Protocol](#protocol)). It needs no Reolink
-cloud account and no other software — you connect directly to a device by
-its UID, and Reoling resolves the P2P path itself.
+Reoling implements the Baichuan protocol from scratch, in Rust, based on observed wire behavior (see [Protocol](#protocol)). It needs no Reolink cloud account and no other software — you connect directly to a device by its UID, and Reoling resolves the P2P path itself.
 
-A UDP receive task keeps draining the socket and acknowledging packets
-independently of the video pipeline, and every video frame is pushed
-straight into GStreamer from the network thread, so a busy GTK main loop
-never affects playback. GStreamer's `decodebin` picks the decoder, in the
-order the Decoding setting gives it: by default a hardware decoder on the
-integrated GPU first, then one on a dedicated GPU, then software.
+A UDP receive task keeps draining the socket and acknowledging packets independently of the video pipeline, and every video frame is pushed straight into GStreamer from the network thread, so a busy GTK main loop never affects playback. GStreamer's `decodebin` picks the decoder, in the order the Decoding setting gives it: by default a hardware decoder on the integrated GPU first, then one on a dedicated GPU, then software.
 
 ## Project layout
 
@@ -387,173 +237,74 @@ src/
 ├── protocol/    Wire protocol only: binary framing, XML, BCEncrypt/AES.
 │                No I/O, no async runtime — a pure, testable codec.
 ├── transport/   P2P/UDP: UID resolution, NAT traversal, relay fallback,
-│                and the reliable BCUDP connection.
+│                the reliable BCUDP connection, and the search for
+│                devices on the local network.
 ├── client.rs    Client/session API: login and live video;
 │                `client/replay.rs`: recordings, events, playback and
-│                downloads; `client/settings.rs`: the settings pages.
+│                downloads; `client/settings.rs`: the settings pages
+│                and their writes.
 ├── talk.rs      ADPCM encoding for Talk.
 ├── ui/          GTK4 + GStreamer desktop app (main window, sidebar,
 │                dialogs, settings, playback, downloads, video and audio).
 └── main.rs      The `reoling` binary.
 examples/        Small diagnostic tools (UID probe, media trace analysis).
 data/            Icons and the desktop entry.
-docs/            Screenshots used by this README.
-scripts/         Packaging: the GTK 4 sink build, the AppImage tools and
-                 build, and a rehearsal of the release in a container.
+docs/            FEATURES.md (every feature), the installation, hardware
+                 decoding and package-building guides, and the README's
+                 screenshots.
+scripts/         Packaging: the GTK 4 sink build, the AppImages' tools,
+                 builds and container smoke tests, and a rehearsal of
+                 the release in a container.
 ```
 
 Reoling is a Linux-only desktop application.
 
 ## Installation
 
-Every release on GitHub — <https://github.com/derSobi/Reoling/releases> —
-carries two packages for x86_64 Linux, both built on Ubuntu 24.04 LTS by
-the release workflow (`.github/workflows/release.yml`) so that they run on
-24.04 and everything newer:
+Download a package from the [latest release](https://github.com/derSobi/Reoling/releases/latest). All three are for x86_64 Linux, built on Ubuntu 24.04 LTS so that they run on 24.04 and everything newer.
 
-- **`reoling_1.0.1-1_amd64.deb`** for Ubuntu 24.04 LTS or newer and
-  Debian 13 or newer (and derivatives with at least those library
-  versions): `sudo apt install ./reoling_1.0.1-1_amd64.deb`. apt
-  installs the GTK 4 and GStreamer runtime with it — the base, good and
-  bad plugin sets (parsers, muxers, the nvcodec and va hardware decoders),
-  the libav software decoders and a PulseAudio, PipeWire or ALSA sink —
-  and recommends a VA-API driver (`va-driver-all`, or the one for your
-  GPU) for hardware decoding and a keyring (GNOME Keyring or KWallet) for
-  the device passwords. Ubuntu 24.04 has no `gstreamer1.0-gtk4` package, so
-  the .deb carries GStreamer's GTK 4 paintable sink itself, in
-  `/usr/lib/reoling/gstreamer-1.0`, a directory `reoling` adds to its
-  plugin registry when it starts. Reoling then appears in the
-  applications menu; `reoling --version` prints the installed version.
-- **`Reoling-1.0.1-x86_64.AppImage`** for any other distribution with
-  glibc 2.39 and GLib 2.80 or newer (Ubuntu 24.04, Fedora 40, Debian 13
-  and later): `chmod +x Reoling-1.0.1-x86_64.AppImage` and run it.
-  The AppImage mounts itself with FUSE 2 (`libfuse2` or `libfuse2t64`);
-  without it, `--appimage-extract-and-run` unpacks it to a
-  temporary directory for that run, and `--appimage-extract` unpacks it
-  for good. Inside are GTK 4, GStreamer with the parsers, muxers, decoders
-  (libav in software; the nvcodec and va plugins for hardware) and sound
-  sinks the app uses, its GTK 4 sink, librsvg and the icons it draws. It
-  uses the system's GTK 4 and GStreamer instead where they are at least as
-  new as its own (GTK 4.14, GStreamer 1.24), so it looks like the
-  desktop's other applications with the desktop's own theme, and its
-  bundled copies otherwise; a line on stderr says which
-  (`reoling: GTK and GStreamer core: host` or `bundled`), and
-  `REOLING_GTK_STACK=bundled` or `host` forces the choice. From the system
-  it always takes glibc, GLib (whose GIO modules read the desktop's
-  settings), Mesa (OpenGL/EGL) or the NVIDIA driver's GL, the X11 or
-  Wayland client libraries, fontconfig and the fonts, PulseAudio or
-  PipeWire (`pipewire-pulse`) or ALSA for sound, `libva` (the FFmpeg
-  libraries behind the software decoders need it too, with `libva-drm` and
-  `libva-x11`; any of them the system lacks comes from the AppImage), the
-  hardware decoding driver — NVIDIA's `libcuda`/`libnvcuvid` for NVDEC, or
-  a VA-API driver for the system's `libva` — and a Secret Service keyring
-  (GNOME Keyring, KWallet) for the device passwords. It follows the
-  desktop's GTK theme (and with it the accent colour); on the bundled GTK,
-  a theme written for a newer GTK may print a few "Theme parser error"
-  lines and lose some of its looks. It keeps its own GStreamer registry
-  under `~/.cache/reoling`. The first
-  time it runs it also gives its own file the Reoling icon in GNOME Files,
-  which otherwise shows the bare "executable" icon for an AppImage: it
-  copies the Reoling icon into your icon theme (under
-  `~/.local/share/icons/hicolor`, for the sizes the system theme lacks)
-  and sets it as the file's custom icon — the GIO attribute
-  `metadata::custom-icon`, which Files shows at every zoom level and gvfs
-  keeps per user and per path; by hand that is
-  `gio set <file> metadata::custom-icon file://<icon>`. It also writes the
-  file's thumbnail-cache entries under `~/.cache/thumbnails` for the file
-  managers and dialogs that read the cache but no custom icon. Both are
-  checked at every start, so a replaced file (a new download) or a moved
-  one gets its icon back the next time it runs. Other file managers
-  (Dolphin among them) may still show the generic icon. Where the .deb is
-  not installed, it also writes the per-user desktop entry
-  `~/.local/share/applications/de.dersobi.reoling.desktop`, which starts
-  the AppImage file: Reoling then appears in the applications menu and the
-  dock shows its icon. The entry names the copy started last (a source
-  build writes the same entry for itself), and the menu hides it once that
-  file is gone. A per-user entry hides the .deb's of the same name, so
-  once the .deb is installed, the next start of either package (the menu
-  still starts the AppImage until then) removes the entry Reoling wrote,
-  and the .deb's takes over. If the AppImage file is deleted before that,
-  Reoling is missing from the menu until `reoling` is started once from a
-  terminal. That is all it touches, and only for the AppImage file it was
-  started from: it installs no thumbnailer and no file type association,
-  so nothing of Reoling's runs on other files.
+- **.deb**, for Ubuntu 24.04 LTS or newer, Debian 13 or newer and their derivatives. apt installs it with everything it needs: `sudo apt install ./reoling_*_amd64.deb` (with several in the folder, type the full name). Guide: [docs/INSTALL-DEB.md](docs/INSTALL-DEB.md).
+- **AppImage, embed** (`Reoling-<version>-embed-x86_64.AppImage`, about 100 MB), for any other distribution with glibc 2.39 and GLib 2.80 or newer: GTK 4, GStreamer and the decoders are inside. Make it executable, then start it by its full name (`<version>` as in the file's name): `chmod +x Reoling-*-x86_64.AppImage`, then `./Reoling-<version>-embed-x86_64.AppImage`.
+- **AppImage, system** (`Reoling-<version>-system-x86_64.AppImage`, about 6 MB), for distributions with GTK 4.14 and GStreamer 1.24 or newer: it takes GTK 4, GStreamer, its plugins and the decoders from the distribution, and where something is missing it says what, and the command that installs it. Started the same way, with `system` in place of `embed`.
 
-Both packages decode video in hardware where they can: NVDEC
-(`nvh264dec`/`nvh265dec`) on an NVIDIA GPU, VA-API (`vah264dec`/
-`vah265dec`) on an Intel or AMD one. With Decoding set to Auto (integrated
-GPU first), the default, Reoling orders the hardware decoders itself:
-those on the integrated GPU first, then those on a GPU whose kind it
-cannot tell, then those on a dedicated card, all of them ahead of the
-libav software decoders, which take over where no driver is present. Auto
-(dedicated GPU first) tries the card first. A GPU counts as dedicated when
-switcheroo-control tags it so, or when it is an Intel or NVIDIA GPU behind
-a PCI bridge; an Intel GPU at 00:02.0 on the root bus is the integrated
-one, and any other GPU is of unknown kind. Settings → Live View &
-Playback → Decoding switches to Hardware (with a choice of device when
-there are several) or Software; System Status lists the hardware decoders
-found (with the kind of GPU, where known), the decoding mode in use and
-the decoders the latest live and recorded streams started with. Hardware
-on a machine without a usable hardware decoder decodes in software
-instead of leaving the picture black, and the Decoding row says so.
+Guide for both AppImages, with the install command for each distribution: [docs/INSTALL-APPIMAGE.md](docs/INSTALL-APPIMAGE.md).
 
-The workflow installs the .deb and starts both packages (`--version`, then
-20 s on a virtual display) on Ubuntu 24.04, the AppImage there on either
-GTK, and the AppImage again in Ubuntu 26.04 and 24.04 containers
-(`scripts/smoke-appimage-in-docker.sh`) before it uploads them. To build
-them yourself — the sink build needs a current stable Rust, and
-`scripts/validate-in-docker.sh --host <output directory>` rehearses the
-whole release in an `ubuntu:24.04` container and runs the container tests:
-
-```bash
-scripts/build-gst-gtk4-plugin.sh target/gst-gtk4   # the GTK 4 sink, where the distribution has none
-cargo install cargo-deb && cargo deb                # target/debian/reoling_1.0.1-1_amd64.deb
-scripts/fetch-appimage-tools.sh ~/appimage-tools    # linuxdeploy, its plugins, appimagetool (pinned)
-APPIMAGE_TOOLS=~/appimage-tools scripts/build-appimage.sh target/release/reoling dist
-```
+All three decode video in hardware where a driver allows it, and in software otherwise: [docs/HARDWARE-DECODING.md](docs/HARDWARE-DECODING.md). To build the packages yourself, and for how the release tests them: [docs/BUILDING-PACKAGES.md](docs/BUILDING-PACKAGES.md).
 
 ## Building from source
 
 Requires:
 
-- Rust (edition 2021, `rust-version` 1.75+ — see `Cargo.toml`)
-- GTK4 (`>= 4.6`, Ubuntu 22.04's baseline) and its development headers
-- GStreamer, including `gstreamer-app`, the GTK4 paintable sink
-  (`gstreamer1.0-gtk4`, or `scripts/build-gst-gtk4-plugin.sh` where the
-  distribution has none) and a decoder plugin (`gstreamer1.0-libav` for
-  software decoding; the nvcodec and va plugins from
-  `gstreamer1.0-plugins-bad` for NVIDIA and VA-API hardware decoding)
+- Rust 1.88+ (edition 2021; required by the locked dependencies)
+- GTK4 (`>= 4.6`, Ubuntu 22.04's baseline) with its Wayland backend, and its development headers
+- `libwayland-client` 1.20 or newer and its development headers (`libwayland-dev`, which `libgtk-4-dev` pulls in)
+- GStreamer, including `gstreamer-app`, the GTK4 paintable sink (`gstreamer1.0-gtk4`, or `scripts/build-gst-gtk4-plugin.sh`, which needs Rust 1.92 or newer, where the distribution has none) and a decoder plugin (`gstreamer1.0-libav` for software decoding; the nvcodec and va plugins from `gstreamer1.0-plugins-bad` for NVIDIA and VA-API hardware decoding)
 
 ```bash
 cargo build --release
 cargo run --release
 ```
 
-Add a device with the **+** in the device list (its UID, or IP and port),
-then log in with the device's username and password.
+Add a device with the **+** in the device list (its UID, or IP and port), then log in with the device's username and password.
 
-To run the full test suite (protocol codec, transport and session logic —
-no real hardware required):
+To run the full test suite (protocol codec, transport and session logic — no real hardware required):
 
 ```bash
 cargo test
 ```
 
-The video zoom rendering test needs a display and runs separately. The
-release workflow and Docker validation run it under Xvfb:
+The video zoom rendering test needs a display and runs separately. The release workflow and Docker validation run it under Xvfb:
 
 ```bash
 cargo test --bin reoling ui::zoom_picture::tests::widget_renders_and_resets -- --ignored --exact
 ```
 
+To build the .deb and the AppImages, see [docs/BUILDING-PACKAGES.md](docs/BUILDING-PACKAGES.md).
+
 ## License
 
-AGPL-3.0-or-later — see [LICENSE](LICENSE) for the full text and
-third-party component notices (GTK4, GStreamer, and the Rust crates
-Reoling depends on).
+AGPL-3.0-or-later — see [LICENSE](LICENSE) for the full text and third-party component notices (GTK4, GStreamer, and the Rust crates Reoling depends on).
 
 ## Protocol
 
-Reoling's Baichuan implementation is checked against packet captures of the
-project's own devices and against probes run on them. Third-party licenses
-are in [LICENSE](LICENSE).
+Reoling's Baichuan implementation is checked against packet captures of the project's own devices and against probes run on them. Third-party licenses are in [LICENSE](LICENSE).

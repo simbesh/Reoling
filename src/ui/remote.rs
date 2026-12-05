@@ -2,7 +2,7 @@
 //! main window) with the direction pad, zoom and focus, plus three pages —
 //! Calibration (a direct action), Monitor Point and Preset Points — reached
 //! through their own buttons and left with "back", the same drill-down
-//! structure the official app uses (`.plans/official_app_screenshots/PTZ-1`)
+//! structure the official app uses
 //! instead of showing everything inlined at once, which made this window far
 //! taller than it needed to be. It acts on whatever channel the main window
 //! is showing.

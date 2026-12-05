@@ -6,6 +6,8 @@ pub const MSG_ID_LOGOUT: u32 = 2;
 pub const MSG_ID_VIDEO: u32 = 3;
 pub const MSG_ID_VIDEO_STOP: u32 = 4;
 pub const MSG_ID_VERSION: u32 = 80;
+/// The device's own UID (`Uid`), asked with no Extension and no body.
+pub const MSG_ID_UID: u32 = 114;
 /// What a channel supports (siren, spotlight, ...), asked per channel.
 pub const MSG_ID_ABILITY_SUPPORT: u32 = 58;
 /// On-screen-display settings of a channel; carries the channel's name.
@@ -25,8 +27,7 @@ pub const MSG_ID_SET_ZOOM_FOCUS: u32 = 295;
 /// Pan/tilt movement of a camera.
 pub const MSG_ID_PTZ: u32 = 18;
 /// PTZ Guard / "Monitor Point": sets, saves or moves to the saved home
-/// position (write) and reads its current state (read). See
-/// `.plans/reolink-baichuan-calibration-monitor-point.md`.
+/// position (write) and reads its current state (read).
 pub const MSG_ID_PTZ_GUARD: u32 = 331;
 pub const MSG_ID_GET_PTZ_GUARD: u32 = 332;
 /// Re-calibrates the pan/tilt mechanism.
@@ -60,6 +61,12 @@ pub const MSG_ID_SUBSCRIBE: u32 = 192;
 pub const MSG_ID_ALARM_EVENT: u32 = 33;
 /// Pushed by NVRs / Home Hubs: the channel list. Not requestable.
 pub const MSG_ID_CHANNEL_INFO: u32 = 145;
+/// Bodiless request the official app sends about every 6 s while it streams
+/// nothing, to a Home Hub and an NVR alike (seen in our captures). The
+/// device answers 200 with a `LinkType` body naming its network link (`LAN`
+/// in our captures, relay sessions included). Reoling sends it to keep an
+/// idle session open.
+pub const MSG_ID_LINK_TYPE: u32 = 93;
 
 /// Opens a recorded file for playback, by the `Id` a file search returned,
 /// right after a `MSG_ID_REPLAY_SEEK`. There is no XML reply. The device
@@ -216,7 +223,7 @@ impl BcMeta {
     }
 }
 
-/// A parsed extension XML block (Task 7) precedes the main payload when
+/// A parsed extension XML block precedes the main payload when
 /// `payload_offset` is non-zero.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModernMsg {

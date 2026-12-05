@@ -1,39 +1,37 @@
-# Ignoră tot
+# Ignore everything
 *
 
-# Permite traversarea directoarelor
+# Let git walk into directories
 !*/
 
-# Fișierele de la rădăcina proiectului
+# Files at the root of the project
 !/.gitignore
 !/Cargo.toml
 !/Cargo.lock
 !/LICENSE
 !/README.md
 !/CHANGELOG.md
+!/HARDWARE.md
 
-# Metadate GitHub (butonul Sponsor) și workflow-ul de release
+# GitHub metadata (the Sponsor button) and the release workflow
 !/.github/
 !/.github/FUNDING.yml
 !/.github/workflows/
 !/.github/workflows/*.yml
 
-# Codul proiectului
+# The project's code
 !/src/**
 !/examples/**
 !/scripts/**
 !/data/**
 
-# Capturile de ecran din README
+# The README's screenshots
 !/docs/**
 
-# Dar nu artefactele de build
+# But not the build output
 /target/
 
-# Directoare explicit excluse, fără nicio excepție (referințe externe cu
-# propriile lor repo-uri git, plan/spec-uri interne, jurnal local, config
-# de unealtă) — trebuie să vină DUPĂ `!*/`, ca reguli mai specifice care
-# au prioritate, altfel `!*/` le-ar re-permite ca "embedded git repos".
+# Local references and agent planning files
 /other/
 /.plans/
 /.claude/

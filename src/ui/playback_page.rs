@@ -436,7 +436,8 @@ impl PlaybackPage {
         let timeline_row = GtkBox::new(Orientation::Horizontal, 8);
         timeline_row.set_margin_top(6);
         timeline_row.set_margin_bottom(6);
-        timeline_row.set_margin_start(8);
+        // The device list's divider takes presses up to about 15 px into the page.
+        timeline_row.set_margin_start(16);
         timeline_row.set_margin_end(8);
         timeline_row.append(timeline.widget());
         timeline_row.append(&whole_day);
@@ -1207,6 +1208,13 @@ impl PlaybackPage {
         self.timeline.set_position(Some(seconds));
         self.time.set_text(&time_text(at));
         self.playing.set(true);
+        // Plays: a picture that failed is tried again (see `toggle_play`), unless the listed
+        // files of this stream show the device thread will refuse the seek and open nothing.
+        let refused = self.files_stream.get() == self.want_stream.get()
+            && matches!(&*self.files.borrow(), Some(Ok(files)) if all_end_by(files, at));
+        if !refused {
+            self.video.retry_picture();
+        }
         self.send_player(|link| link.playback_seek(at));
         self.refresh();
     }
@@ -1223,7 +1231,23 @@ impl PlaybackPage {
             self.send_player(DeviceLink::playback_pause);
         } else {
             self.playing.set(true);
+            // After "no picture" (see `picture_unavailable`), Play tries
+            // again with a new sink; a picture that works keeps its sink.
+            self.video.retry_picture();
             self.send_player(DeviceLink::playback_play);
+        }
+        self.refresh();
+    }
+
+    /// The footage cannot be shown here (see `VideoView::connect_problem`;
+    /// the view keeps the reason, which the message over the picture shows):
+    /// playback pauses as Pause would, so that the device stops sending what
+    /// nothing can show. Play tries again.
+    pub fn picture_unavailable(&self, _text: &str) {
+        if self.playing.get() && self.is_ready() {
+            self.video.freeze();
+            self.playing.set(false);
+            self.send_player(DeviceLink::playback_pause);
         }
         self.refresh();
     }
@@ -1236,14 +1260,25 @@ impl PlaybackPage {
     }
 
     /// The other stream has other files: the day is listed again, and the
-    /// timeline keeps the old ones until they come.
+    /// timeline keeps the old ones until they come. Why the old stream showed
+    /// no picture (see `picture_unavailable`) does not hold for the new one:
+    /// that picture and its reason go first (`VideoView::retry_picture`), as
+    /// the live view's do on a stream switch, and Play builds a sink for the
+    /// new stream.
     fn stream_chosen(&self, stream: RecordStream) {
         self.auto_latest.set(false);
         self.send(|link| { let _ = link.thumbnails.send(None); });
         self.clear_cards();
+        let failed = self.video.problem().is_some();
+        if failed {
+            self.video.retry_picture();
+        }
         self.want_stream.set(stream);
         if self.is_ready() && self.day.get().is_some() {
             self.send(|link| link.playback_stream(stream));
+        }
+        if failed {
+            self.refresh();
         }
     }
 
@@ -1785,6 +1820,7 @@ impl PlaybackPage {
         let lost = self.lost.borrow();
         let last_error = self.last_error.borrow();
         let phase = state.as_ref().map(|s| s.phase);
+        let problem = self.video.problem();
         let situation = Situation {
             device: self.device.borrow().is_some(),
             lost: lost.as_deref(),
@@ -1797,6 +1833,7 @@ impl PlaybackPage {
             picture: self.video.current_sink().is_some(),
             played_out: phase == Some(PlayerPhase::Ended) && self.played_out(),
             error: last_error.as_deref(),
+            problem: problem.as_deref(),
         };
         match message_of(&situation) {
             Some(text) => {
@@ -2079,6 +2116,8 @@ struct Situation<'a> {
     /// After the day's last recording, the picture has played out.
     played_out: bool,
     error: Option<&'a str>,
+    /// Why the footage cannot be shown (see `VideoView::problem`).
+    problem: Option<&'a str>,
 }
 
 /// The message over the picture, or none when the picture speaks for
@@ -2107,6 +2146,9 @@ fn message_of(s: &Situation) -> Option<String> {
         Some(Err(e)) => return Some(format!("Could not list the recordings: {e}")),
         Some(Ok(0)) => return Some("No recordings on this day".to_string()),
         Some(Ok(_)) => {}
+    }
+    if let Some(problem) = s.problem {
+        return Some(problem.to_string());
     }
     match s.phase {
         None | Some(PlayerPhase::Idle) => Some("Click the timeline or press Play".to_string()),
@@ -2156,6 +2198,12 @@ fn spans_of(files: &[FileSpan], day: CivilTime) -> Vec<(f64, f64)> {
         .iter()
         .map(|f| (seconds_of_day(timeline_of(f.start), day), seconds_of_day(timeline_of(f.end), day)))
         .collect()
+}
+
+/// Whether every recording ends by `at` (its end is exclusive): a seek there
+/// finds nothing to open (the device thread's `file_for_time`).
+fn all_end_by(files: &[FileSpan], at: CivilTime) -> bool {
+    files.iter().all(|f| f.end <= at)
 }
 
 /// Group detection types that start together into one displayed incident.
@@ -2513,6 +2561,7 @@ mod tests {
             picture: true,
             played_out: false,
             error: None,
+            problem: None,
         }
     }
 
@@ -2568,6 +2617,31 @@ mod tests {
         assert_eq!(message(Some(PlayerPhase::Failed), true, false).as_deref(), Some("The recording broke off"));
         let failed = Situation { phase: Some(PlayerPhase::Failed), error: Some("The recording broke off: reset"), ..playing() };
         assert_eq!(message_of(&failed).as_deref(), Some("The recording broke off: reset"));
+    }
+
+    #[test]
+    fn a_picture_problem_shows_over_the_footage() {
+        let problem = "No H.265 decoder on this system. Install one with: sudo apt install gstreamer1.0-libav";
+        // Playing, paused, failed: the reason.
+        for phase in [PlayerPhase::Playing, PlayerPhase::Paused, PlayerPhase::Opening, PlayerPhase::Failed] {
+            let s = Situation { phase: Some(phase), problem: Some(problem), ..playing() };
+            assert_eq!(message_of(&s).as_deref(), Some(problem), "{phase:?}");
+        }
+        let s = Situation { phase: Some(PlayerPhase::Paused), picture: false, problem: Some(problem), ..playing() };
+        assert_eq!(message_of(&s).as_deref(), Some(problem));
+        // The device, the connection, the readiness, the day and its
+        // recordings still come first.
+        let with = |s: Situation<'static>| message_of(&Situation { problem: Some(problem), ..s });
+        assert_eq!(with(Situation { device: false, ..playing() }).as_deref(), Some("Select a device"));
+        let lost = Situation { lost: Some("timed out"), ..playing() };
+        assert_eq!(with(lost).as_deref(), Some("Disconnected: timed out"));
+        assert_eq!(with(Situation { readiness: Readiness::Connecting, ..playing() }).as_deref(), Some("Connecting…"));
+        let no_day = Situation { day: false, files: None, phase: None, ..playing() };
+        assert_eq!(with(no_day).as_deref(), Some("Choose a day"));
+        assert_eq!(
+            with(Situation { files: Some(Ok(0)), phase: None, ..playing() }).as_deref(),
+            Some("No recordings on this day")
+        );
     }
 
     #[test]
@@ -2639,6 +2713,17 @@ mod tests {
         // Any time of the day stands for that day.
         assert_eq!(spans_of(&files, t(19, 14, 0, 0)), spans_of(&files, day));
         assert!(spans_of(&[], day).is_empty());
+    }
+
+    #[test]
+    fn a_seek_opens_nothing_only_once_every_recording_has_ended() {
+        let files = [span(t(19, 10, 0, 0), t(19, 10, 5, 0)), span(t(19, 11, 0, 0), t(19, 11, 5, 0))];
+        assert!(all_end_by(&files, t(19, 11, 5, 0)));
+        assert!(all_end_by(&files, t(19, 12, 0, 0)));
+        assert!(!all_end_by(&files, t(19, 11, 4, 59)));
+        // In a gap or before the first file, the next file opens.
+        assert!(!all_end_by(&files, t(19, 10, 30, 0)));
+        assert!(!all_end_by(&files, t(19, 9, 0, 0)));
     }
 
     #[test]

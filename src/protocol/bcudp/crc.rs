@@ -30,7 +30,7 @@ mod tests {
     #[test]
     fn crc_matches_a_real_captured_relay_reply() {
         // Ground truth from a live packet capture against the real Reolink
-        // P2P relay infrastructure during MVP debugging (2026-09-13): the
+        // P2P relay infrastructure during debugging (2026-09-13): the
         // 104-byte encrypted payload of a genuine M2C_Q_R reply, and the
         // checksum the relay itself put in that same packet's header.
         let encrypted: [u8; 104] = [

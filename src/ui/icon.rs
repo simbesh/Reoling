@@ -16,8 +16,29 @@ use gtk4::gio::{self, prelude::*};
 use md5::{Digest, Md5};
 
 /// The icon name shipped in `data/icons/hicolor/*/apps/`; also the
-/// application id, so desktop environments match the window to the icon.
+/// application id and the program name (see [`set_program_name`]), so
+/// desktop environments match the window to the icon.
 pub const ICON_NAME: &str = "de.dersobi.reoling";
+
+/// Makes the program name the application id. On X11 GTK writes the
+/// program name as both parts of every window's `WM_CLASS`, by which a dock
+/// or panel finds the window's desktop entry (its file name and its
+/// `StartupWMClass` are the application id): the entry's icon and one group
+/// with the launcher. GLib would otherwise take the executable's name,
+/// `reoling`. Wayland's app id is the application id for the main window
+/// either way; a window of no application (Camera control, the settings
+/// windows, the dialogs) gets the program name there as well.
+///
+/// Call first in `main`: GTK reads the name when it opens the display, and
+/// GStreamer's option parsing sets it to the executable's name if nothing
+/// has by then.
+pub fn set_program_name() {
+    glib::set_prgname(Some(ICON_NAME));
+    // The application name falls back to the program name. The sound server
+    // knows the audio stream by it and keeps its volume under that name: it
+    // stays what it was.
+    glib::set_application_name("reoling");
+}
 
 /// Makes the app icon available and sets it as every window's icon. Call
 /// once the display exists (from the application's `startup` handler).
@@ -144,7 +165,7 @@ fn write_user_desktop_entry(user_data: &Path, entry: &str) -> io::Result<bool> {
 /// that is not UTF-8, holds a control character, or a `%`: GLib looks the
 /// program up before it expands the field codes and runs it after, so
 /// neither `%` nor `%%` names the file both times.
-fn exec_quoted(path: &Path) -> Option<String> {
+pub(crate) fn exec_quoted(path: &Path) -> Option<String> {
     let path = path.to_str().filter(|path| !path.chars().any(|c| c.is_control() || c == '%'))?;
     let mut quoted = String::with_capacity(path.len() + 2);
     quoted.push('"');
@@ -250,6 +271,30 @@ fn runs_from_own_appdir(exe: &Path, appimage: &Path, appdir: &Path) -> bool {
     exe.starts_with(&appdir)
         && same_file(&exe, &appdir.join("usr/bin/reoling"))
         && fs::metadata(appimage).is_ok_and(|meta| meta.is_file())
+}
+
+/// The file that starts this build again, for an entry the desktop runs
+/// later (the autostart entry, see `settings::set_autostart`): the AppImage
+/// file when the AppImage runtime started this very process, as the
+/// executable inside it is gone with the image's mount once the app exits;
+/// else the running executable. `None` when that cannot be found.
+pub(crate) fn own_program() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let (appimage, appdir) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"));
+    Some(program_of(exe, appimage.as_deref().map(Path::new), appdir.as_deref().map(Path::new)))
+}
+
+/// [`own_program`] for the running executable `exe`, given `APPIMAGE` and
+/// `APPDIR`: `appimage` when the runtime that mounted it at `appdir` started
+/// `exe` (see [`runs_from_own_appdir`]), else `exe`. The runtime resolves
+/// every link for `APPIMAGE`, so that is the file itself; the variables an
+/// AppImage passed on to a shell it started name a file that is not this
+/// build.
+pub(crate) fn program_of(exe: PathBuf, appimage: Option<&Path>, appdir: Option<&Path>) -> PathBuf {
+    match (appimage, appdir) {
+        (Some(appimage), Some(appdir)) if runs_from_own_appdir(&exe, appimage, appdir) => appimage.to_path_buf(),
+        _ => exe,
+    }
 }
 
 /// The work of [`install_appimage_integration`], for the AppImage mounted
@@ -556,7 +601,7 @@ fn thumbnail_key(uri: &str) -> String {
 /// Creates `path`'s directories (those missing, with `dir_mode`) and the
 /// file (`file_mode`, whatever the umask) through a temporary name in the
 /// same directory, so a reader never sees a half-written file.
-fn write_atomically(path: &Path, bytes: &[u8], dir_mode: u32, file_mode: u32) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8], dir_mode: u32, file_mode: u32) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("no parent directory"))?;
     fs::DirBuilder::new().recursive(true).mode(dir_mode).create(dir)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -992,6 +1037,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn own_program_is_the_appimage_file_that_started_the_app() {
+        let dir = scratch("own-program");
+        let appimage = dir.join("My Apps/Reoling-1.0.4-x86_64.AppImage");
+        let (own, foreign, installed) = (dir.join(".mount_Reolin"), dir.join(".mount_Other"), dir.join("bin/reoling"));
+        let exe = own.join("usr/bin/reoling");
+        for file in [appimage.clone(), exe.clone(), foreign.join("usr/bin/reoling"), installed.clone()] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"\x7fELF").unwrap();
+        }
+        // Started by the AppImage runtime: the file, not the executable in
+        // the image's mount.
+        assert_eq!(program_of(exe.clone(), Some(&appimage), Some(&own)), appimage);
+        // Not from an AppImage: the running executable.
+        assert_eq!(program_of(installed.clone(), None, None), installed);
+        // Started from a shell some AppImage started, with its APPIMAGE and
+        // APPDIR: not that file.
+        assert_eq!(program_of(installed.clone(), Some(&appimage), Some(&own)), installed);
+        assert_eq!(program_of(exe.clone(), Some(&appimage), Some(&foreign)), exe);
+        // One of the two alone is no runtime's.
+        assert_eq!(program_of(exe.clone(), Some(&appimage), None), exe);
+        assert_eq!(program_of(exe.clone(), None, Some(&own)), exe);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The desktop entry in `data/`, the one the AppImage bundles.
     const BUNDLED_ENTRY: &str = include_str!("../../data/de.dersobi.reoling.desktop");
 
@@ -1111,5 +1181,54 @@ mod tests {
         fs::write(&entry, appimage).unwrap();
         assert!(retire_generated_desktop_entry(&dir).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a window's `WM_CLASS` is matched against: the desktop entry's
+    /// file name and its `StartupWMClass`, both the program name.
+    #[test]
+    fn desktop_entry_names_the_program() {
+        assert_eq!(DESKTOP_FILE.strip_suffix(".desktop"), Some(ICON_NAME));
+        let keyfile = glib::KeyFile::new();
+        keyfile.load_from_data(BUNDLED_ENTRY, glib::KeyFileFlags::NONE).unwrap();
+        assert_eq!(keyfile.string("Desktop Entry", "StartupWMClass").unwrap(), ICON_NAME);
+    }
+
+    /// Needs a display, an X11 one for the check that matters (`GDK_BACKEND=x11`,
+    /// e.g. under `xvfb-run`), and `xprop`: a window opened once the program
+    /// name is set has the application id as both parts of its `WM_CLASS`.
+    /// `gtk4::test`: on the one thread every GTK test shares, which opened the
+    /// display before this runs. So this checks the windows only; that `main`
+    /// sets the name before the display opens (the X11 leader window takes it
+    /// then) is for a run of the app to show.
+    #[gtk4::test]
+    #[ignore = "opens a window on the display; run explicitly"]
+    fn x11_window_class_is_the_application_id() {
+        use gtk4::prelude::{GtkWindowExt, WidgetExt};
+        set_program_name();
+        assert_eq!(glib::prgname().as_deref(), Some(ICON_NAME));
+        assert_eq!(glib::application_name().as_deref(), Some("reoling"));
+        let backend = Display::default().expect("a display").type_().name();
+        if backend != "GdkX11Display" {
+            eprintln!("WM_CLASS is X11's; not checked on {backend}");
+            return;
+        }
+        let title = "Reoling WM_CLASS check";
+        let window = gtk4::Window::builder().title(title).default_width(120).default_height(80).build();
+        window.present();
+        let ctx = glib::MainContext::default();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !window.is_mapped() && std::time::Instant::now() < until {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(window.is_mapped(), "the window is not mapped after 5 s");
+        let out = std::process::Command::new("xprop").args(["-name", title, "WM_CLASS"]).output();
+        window.destroy();
+        let out = out.expect("xprop (x11-utils) runs");
+        assert!(out.status.success(), "xprop: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("WM_CLASS(STRING) = \"{ICON_NAME}\", \"{ICON_NAME}\"")
+        );
     }
 }

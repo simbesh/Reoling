@@ -20,16 +20,18 @@ pub mod playback_timeline;
 pub mod product_image;
 pub mod recording_file;
 pub mod remote;
+pub mod requirements;
 pub mod schedule_grid;
 pub mod secrets;
 pub mod settings;
+pub mod settings_edit;
 pub mod settings_pages;
 pub mod settings_view;
 pub mod settings_window;
 pub mod sidebar;
 mod detections;
 pub mod video_view;
-mod zoom_picture;
+pub mod zoom_picture;
 
 mod multi_view;
 

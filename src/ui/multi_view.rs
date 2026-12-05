@@ -1,7 +1,7 @@
 //! Local multi-camera layouts. Each occupied tile owns an independent session.
 use super::{
     audio::AudioOutput,
-    bridge::{self, DeviceEvent, DeviceLink, UidTransport},
+    bridge::{self, DeviceEvent, DeviceLink},
     device_store::Device,
     secrets,
     sidebar::Status,
@@ -290,12 +290,44 @@ struct Tile {
     playing_profile: Cell<reoling::StreamProfile>,
     pending: RefCell<Option<PendingStream>>,
     attempted: Cell<bool>,
+    failed: Cell<bool>,
+    refused: Cell<bool>,
+    trial: Cell<bool>,
+    trial_gate: reoling::TrialGate,
+    continuation: RefCell<Option<(bool, bridge::Carried)>>,
     stopped: Cell<bool>,
     selected: Cell<bool>,
     audio_volume: Cell<f64>,
     audio: RefCell<Option<Arc<AudioOutput>>>,
 }
 impl Tile {
+    fn cancel_trial(&self) {
+        if !self.trial.replace(false) { return; }
+        self.trial_gate.cancel();
+        if let Some(pending) = self.pending.borrow().as_ref() {
+            if let Some(link) = &pending.link { link.cancel_trial(); }
+        }
+        self.continuation.borrow_mut().take();
+        reoling::diag::masked(format_args!("TRIAL ended: cancelled"));
+    }
+
+    fn trial_available(&self) -> bool {
+        self.selected.get() && self.refused.get() && !self.trial.get()
+            && self.pending.borrow().as_ref().is_some_and(|p| p.link.is_some())
+    }
+
+    fn start_trial(&self) {
+        if !self.trial_available() { return; }
+        let Some(camera) = self.assigned.borrow().clone() else { return };
+        self.trial.set(true);
+        if let Some(pending) = self.pending.borrow().as_ref() {
+            if let Some(link) = &pending.link {
+                link.try_live(camera.channel, pending.profile, self.trial_gate.number());
+            }
+        }
+        self.status.set_text("Trying other live view requests…");
+    }
+
     fn set_audio_volume(&self, volume: f64) {
         let previous = self.audio_volume.replace(volume);
         if let Some(audio) = self.audio.borrow().as_ref() {
@@ -335,6 +367,9 @@ impl Tile {
         }
     }
     fn stop(&self) {
+        self.cancel_trial();
+        self.failed.set(false);
+        self.refused.set(false);
         self.stop_audio();
         self.report(None);
         self.generation.set(self.generation.get() + 1);
@@ -362,11 +397,17 @@ impl Tile {
         self.link.replace(pending.link.take());
         self.playing_generation.set(Some(generation));
         self.playing_profile.set(pending.profile);
+        self.failed.set(false);
+        self.refused.set(false);
+        self.trial.set(false);
         self.status.set_text("");
         self.report(Some(Status::Streaming));
         true
     }
     fn stream_failed(&self, generation: u64, reason: &str, status: Status) {
+        if !self.accepts(generation) { return; }
+        self.failed.set(true);
+        self.cancel_trial();
         if self.pending.borrow().as_ref().is_some_and(|p| p.generation == generation) {
             self.pending.borrow_mut().take();
             if self.playing_generation.get().is_some() {
@@ -390,14 +431,17 @@ impl Tile {
         device: Device,
         camera: Camera,
         password: Option<String>,
-        transport: UidTransport,
     ) {
+        let continuation = self.continuation.borrow_mut().take();
+        if continuation.is_none() { self.cancel_trial(); }
+        self.failed.set(false);
+        self.refused.set(false);
         self.stopped.set(false);
         self.update_quality(&device, camera.channel);
         self.pending.borrow_mut().take();
         self.attempted.set(true);
         // Switching back while an upgrade is loading needs no reconnect.
-        if self.link.borrow().is_some() && self.profile.get() == self.playing_profile.get() {
+        if continuation.is_none() && self.link.borrow().is_some() && self.profile.get() == self.playing_profile.get() {
             self.status.set_text("");
             return;
         }
@@ -416,14 +460,23 @@ impl Tile {
         // Playing reports an encoded frame queued to GStreamer. Wait for a
         // drawable picture before retiring the stream still on screen.
         let weak = Rc::downgrade(self);
-        let started = std::time::Instant::now();
+        let mut ready_since = None;
         glib::timeout_add_local(std::time::Duration::from_millis(20), move || {
             let Some(tile) = weak.upgrade() else { return glib::ControlFlow::Break };
             if !tile.pending.borrow().as_ref().is_some_and(|p| p.generation == generation) {
                 return glib::ControlFlow::Break;
             }
             if tile.finish_switch(generation) { return glib::ControlFlow::Break; }
-            if started.elapsed() >= std::time::Duration::from_secs(20) {
+            let problem = tile.pending.borrow().as_ref().and_then(|p| p.video.problem());
+            if let Some(reason) = problem {
+                tile.stream_failed(generation, &reason, Status::Failed(reason.clone()));
+                return glib::ControlFlow::Break;
+            }
+            if tile.failed.get() || tile.trial.get() {
+                ready_since = None;
+                return glib::ControlFlow::Continue;
+            }
+            if ready_since.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_secs(20) {
                 let reason = "Stream did not produce video; Retry streams";
                 tile.stream_failed(generation, reason, Status::Failed(reason.into()));
                 return glib::ControlFlow::Break;
@@ -444,9 +497,14 @@ impl Tile {
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel::<bridge::SinkRequest>(1);
             let (replay_tx, _replay_rx) = tokio::sync::mpsc::channel(1);
+            let network = reoling::transport::lan_search::current_network();
+            let saved = device.saved_address_for(network);
+            let legacy = continuation.as_ref().is_some_and(|(legacy, _)| *legacy);
+            let carried = continuation.map(|(_, carried)| carried).unwrap_or_default();
             let link = bridge::spawn_device(
-                device.target, device.username, password, transport, tx, replay_tx,
+                device.target.clone(), device.username.clone(), password.clone(), saved, device.lan_rejected, false, tx, replay_tx,
                 tile.pending.borrow().as_ref().unwrap().audio.as_ref().unwrap().clone(),
+                tile.index.get() as u32 + 1, legacy, tile.trial_gate.clone(), carried,
             );
             let events = link.events.clone();
             tile.pending.borrow_mut().as_mut().unwrap().link = Some(link);
@@ -477,7 +535,11 @@ impl Tile {
                     DeviceEvent::Connected(_) => {
                         if t.link.borrow().is_none() { t.report(Some(Status::Connected)); }
                         if let Some(pending) = t.pending.borrow().as_ref().filter(|p| p.generation == generation) {
-                            if let Some(link) = &pending.link { link.play(camera.channel, pending.profile); }
+                            if let Some(link) = &pending.link {
+                                if legacy && t.trial.get() {
+                                    link.try_live_after_cipher(camera.channel, pending.profile, t.trial_gate.number());
+                                } else { link.play(camera.channel, pending.profile); }
+                            }
                         }
                     }
                     DeviceEvent::Playing if playing => {
@@ -489,15 +551,44 @@ impl Tile {
                             Status::LoginNeeded("Login rejected".into()));
                         return;
                     }
-                    DeviceEvent::Lost(reason) | DeviceEvent::PlayFailed(reason) => {
+                    DeviceEvent::PlayFailed { reason, refused, .. } if !playing => {
+                        t.trial.set(false);
+                        t.failed.set(true);
+                        t.refused.set(refused);
+                        t.status.set_text(&reason);
+                        // Keep the authenticated pending connection for the diagnostic trial.
+                        // A failed upgrade leaves the old picture and audio playing.
+                        t.report(Some(if t.playing_generation.get().is_some() { Status::Streaming } else { Status::Failed(reason) }));
+                    }
+                    DeviceEvent::TrialAccepted { stream, .. } => {
+                        t.trial.set(false);
+                        t.failed.set(false);
+                        t.refused.set(false);
+                        if let Some(pending) = t.pending.borrow_mut().as_mut() { pending.profile = stream; }
+                        t.set_profile(stream);
+                    }
+                    DeviceEvent::TrialReconnect { legacy, message, carried } => {
+                        let resume = legacy && t.trial.get() && t.selected.get();
+                        t.trial.set(resume);
+                        if !resume {
+                            t.stream_failed(generation, message.unwrap_or(bridge::NO_FORM_ACCEPTED),
+                                Status::Failed(message.unwrap_or(bridge::NO_FORM_ACCEPTED).into()));
+                            return;
+                        }
+                        *t.continuation.borrow_mut() = Some((true, carried));
+                        t.start(device.clone(), camera.clone(), Some(password.clone()));
+                        return;
+                    }
+                    DeviceEvent::Lost(reason) | DeviceEvent::PlayFailed { reason, .. } => {
                         t.stream_failed(generation, &reason, Status::Failed(reason.clone()));
                         return;
                     }
                     event @ (DeviceEvent::Encoding { .. }
                         | DeviceEvent::ChannelEncodeProfiles { .. }
                         | DeviceEvent::ChannelVersion { .. }
-                        | DeviceEvent::Settings(_)
+                        | DeviceEvent::Settings { .. }
                         | DeviceEvent::SettingsDeferred(_)
+                        | DeviceEvent::SettingsWritten { .. }
                         | DeviceEvent::ControlReply { msg_id: 57, .. }
                         | DeviceEvent::ControlFailed(_)) if playing && t.selected.get() => {
                         if let Some(handler) = t.settings_events.borrow().as_ref() {
@@ -535,13 +626,12 @@ pub struct MultiView {
     volume: Cell<f64>,
     pending_fill: Cell<bool>,
     catalog: Catalog,
-    transport: UidTransport,
     preset: gtk4::DropDown,
     name: gtk4::Entry,
     notice: gtk4::Label,
 }
 impl MultiView {
-    pub fn new(catalog: Catalog, transport: UidTransport, on_status: StreamStatus, on_alarms: StreamAlarms) -> Rc<Self> {
+    pub fn new(catalog: Catalog, on_status: StreamStatus, on_alarms: StreamAlarms) -> Rc<Self> {
         let config = Config::load();
         let changed: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let changes = changed.clone();
@@ -655,7 +745,6 @@ impl MultiView {
             volume: Cell::new(0.5),
             pending_fill: Cell::new(false),
             catalog,
-            transport,
             preset,
             name,
             notice,
@@ -756,6 +845,21 @@ impl MultiView {
     }
     pub fn selected_video(&self) -> Option<Rc<VideoView>> {
         self.selected_tile().map(|tile| tile.video.clone())
+    }
+    pub fn selected_failed(&self) -> bool {
+        self.selected_tile().is_some_and(|tile| tile.failed.get())
+    }
+    pub fn trial_available(&self, key: &str) -> bool {
+        self.active.get() && self.selected_tile().is_some_and(|tile|
+            tile.assigned.borrow().as_ref().is_some_and(|c| c.key == key) && tile.trial_available())
+    }
+    pub fn start_trial(&self, key: &str) {
+        if self.trial_available(key) {
+            if let Some(tile) = self.selected_tile() { tile.start_trial(); }
+        }
+    }
+    pub fn cancel_trials(&self) {
+        for tile in self.tiles.borrow().iter() { tile.cancel_trial(); }
     }
     pub fn selected_running(&self) -> bool {
         self.selected_tile().is_some_and(|tile| tile.playing_generation.get().is_some())
@@ -963,7 +1067,6 @@ impl MultiView {
                     d.clone(),
                     camera,
                     passwords.get(&d.key).cloned(),
-                    self.transport,
                 );
             } else {
                 tile.status
@@ -1000,6 +1103,7 @@ impl MultiView {
         // Silence the old selection before enabling the new one.
         for tile in tiles.iter() {
             tile.set_audio_volume(0.0);
+            tile.cancel_trial();
             tile.selected.set(false);
             tile.root.remove_css_class("active-tile");
         }
@@ -1081,6 +1185,7 @@ impl MultiView {
         let mut previous = std::mem::take(&mut *self.tiles.borrow_mut());
         for tile in &previous {
             tile.set_audio_volume(0.0);
+            tile.cancel_trial();
             tile.selected.set(false);
             tile.root.remove_css_class("active-tile");
         }
@@ -1168,10 +1273,19 @@ impl MultiView {
                 playing_profile: Cell::new(default_profile(layout, index)),
                 pending: RefCell::new(None),
                 attempted: Cell::new(false),
+                failed: Cell::new(false),
+                refused: Cell::new(false),
+                trial: Cell::new(false),
+                trial_gate: reoling::TrialGate::default(),
+                continuation: RefCell::new(None),
                 stopped: Cell::new(false),
                 selected: Cell::new(false),
                 audio_volume: Cell::new(0.0),
                 audio: RefCell::new(None),
+            });
+            let weak_tile = Rc::downgrade(&tile);
+            tile.video.connect_problem(move |text| {
+                if let Some(tile) = weak_tile.upgrade() { tile.status.set_text(text); }
             });
             tile.set_profile(default_profile(layout, index));
             tile.hover(false);
@@ -1279,6 +1393,40 @@ impl MultiView {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires a GTK display and temporary XDG_CONFIG_HOME"]
+    fn selected_tile_trials_cancel_on_selection_and_stop() {
+        gtk4::init().unwrap();
+        let view = MultiView::new(Box::new(|| (vec![], Default::default())),
+            Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+        view.config.borrow_mut().selected = 0;
+        view.rebuild();
+        view.active.set(true);
+        let tile = view.tiles.borrow()[0].clone();
+        *tile.assigned.borrow_mut() = Some(Camera { key: "abc".into(), channel: 3 });
+        let (link, mut commands) = bridge::tests::listened();
+        *tile.pending.borrow_mut() = Some(PendingStream { generation: 1,
+            profile: reoling::StreamProfile::Sub, video: VideoView::new(), link: Some(link), audio: None });
+        tile.failed.set(true);
+        tile.refused.set(true);
+        assert!(view.selected_failed());
+        assert!(view.trial_available("abc"));
+        assert!(!view.trial_available("another"));
+        view.start_trial("abc");
+        assert_eq!(commands.said(), ["TryLive 3 Sub 0"]);
+        assert!(!view.trial_available("abc"), "one trial at a time");
+        view.select_tile(1);
+        assert_eq!(commands.said(), ["CancelTrial"]);
+        assert!(tile.trial_gate.cancelled(0));
+        view.select_tile(0);
+        view.start_trial("abc");
+        assert_eq!(commands.said(), ["TryLive 3 Sub 1"]);
+        tile.stop();
+        assert_eq!(commands.said(), ["CancelTrial", "Shutdown"]);
+        assert!(!view.trial_available("abc"));
+        assert!(!view.selected_failed());
+    }
+
+    #[test]
     #[ignore = "requires GTK, GStreamer and temporary XDG_CONFIG_HOME"]
     fn layout_changes_preserve_streams_and_only_stop_removed_cameras() {
         let config_dir = std::env::var_os("XDG_CONFIG_HOME").unwrap();
@@ -1289,7 +1437,7 @@ mod tests {
         device.key = "abcdef".into();
         device.channel = 7;
         let view = MultiView::new(Box::new(move || (vec![device.clone()], Default::default())),
-            UidTransport::Udp, Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+             Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
         let choose = |layout| {
             let mut child = view.layout_controls.first_child().unwrap().first_child();
             while let Some(widget) = child {
@@ -1329,7 +1477,7 @@ mod tests {
         let kept = original[7].clone();
         let audio = Arc::new(AudioOutput::new(0.0));
         kept.audio.replace(Some(audio.clone()));
-        kept.video.ensure_sink_for(reoling::VideoType::H264);
+        kept.video.ensure_sink_for(reoling::VideoType::H264).unwrap();
         let picture = kept.video.widget().paintable();
         kept.pending.replace(Some(PendingStream {
             generation: 99, profile: reoling::StreamProfile::Main, video: VideoView::new(),
@@ -1381,7 +1529,7 @@ mod tests {
         assert!(std::path::Path::new(&config_dir).starts_with(std::env::temp_dir()));
         gtk4::init().unwrap();
         gstreamer::init().unwrap();
-        let view = MultiView::new(Box::new(|| (vec![], Default::default())), UidTransport::Udp,
+        let view = MultiView::new(Box::new(|| (vec![], Default::default())),
             Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
         let tile = view.tiles.borrow()[0].clone();
         let frame = |size: &str| {
@@ -1405,7 +1553,7 @@ mod tests {
         let feed = |sink: &super::super::video_view::VideoSink, mut frame: reoling::VideoFrame| {
             for i in 0..100 { frame.microseconds = i * 40_000; sink.push_frame(&frame); }
         };
-        let sub = tile.video.ensure_sink_for(reoling::VideoType::H264);
+        let sub = tile.video.ensure_sink_for(reoling::VideoType::H264).unwrap();
         feed(&sub, frame("160x90"));
         pump(&|| tile.video.has_picture());
         tile.playing_generation.set(Some(1));
@@ -1435,7 +1583,7 @@ mod tests {
         assert!(!tile.accepts(2));
         assert_eq!(old_audio.volume(), 0.65);
         stage(3);
-        let main = tile.pending.borrow().as_ref().unwrap().video.ensure_sink_for(reoling::VideoType::H264);
+        let main = tile.pending.borrow().as_ref().unwrap().video.ensure_sink_for(reoling::VideoType::H264).unwrap();
         // A pipeline alone, even after receiving encoded data, is not ready.
         assert!(!tile.finish_switch(3));
         feed(&main, frame("320x180"));
@@ -1475,7 +1623,7 @@ mod tests {
         let received = Rc::clone(&reports);
         let view = MultiView::new(
             Box::new(|| (vec![], Default::default())),
-            UidTransport::Udp,
+
             Rc::new(move |id, key, status| {
                 received.borrow_mut().push((id, key.to_string(), status))
             }),
@@ -1701,7 +1849,7 @@ mod tests {
         gtk4::init().unwrap();
         gstreamer::init().unwrap();
         let view = MultiView::new(Box::new(|| (Vec::new(), Default::default())),
-            UidTransport::Udp, Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+             Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
         view.config.borrow_mut().selected = 0;
         view.rebuild();
         view.assign(0, Some(Camera { key: "test".into(), channel: 0 }));

@@ -20,6 +20,9 @@ pub struct BcXml {
     pub preview: Option<Preview>,
     #[serde(rename = "VersionInfo", skip_serializing_if = "Option::is_none")]
     pub version_info: Option<VersionInfo>,
+    /// Reply to `MSG_ID_UID`.
+    #[serde(rename = "Uid", skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uid>,
     #[serde(rename = "ChannelInfoList", skip_serializing_if = "Option::is_none")]
     pub channel_info_list: Option<ChannelInfoList>,
     #[serde(rename = "OsdChannelName", skip_serializing_if = "Option::is_none")]
@@ -52,8 +55,7 @@ pub struct BcXml {
 
 /// "Monitor Point" in the app's UI — PTZ Guard / Guard Point on the wire: a
 /// saved home position the camera can be sent to, with an optional
-/// automatic-return timer. Read via `MSG_ID_GET_PTZ_GUARD` (332). See
-/// `.plans/reolink-baichuan-calibration-monitor-point.md`.
+/// automatic-return timer. Read via `MSG_ID_GET_PTZ_GUARD` (332).
 #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct PtzGuardXml {
     #[serde(rename = "channelId")]
@@ -152,6 +154,11 @@ pub struct PositionRange {
 /// What the device supports; the per-channel part is what we read.
 #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Support {
+    /// "0" when the device has a third stream (`externStream`): our RLC-520A sends 0 and plays it for the official
+    /// app, our RLC-1224A sends 1 and the app offers it two streams (our captures). Kept as text, so that a value
+    /// we cannot read does not cost the rest of the table.
+    #[serde(rename = "noExternStream")]
+    pub no_extern_stream: Option<String>,
     #[serde(rename = "item", default)]
     pub items: Vec<SupportItem>,
 }
@@ -180,7 +187,7 @@ pub struct SupportItem {
     pub ptz_type: Option<u32>,
     /// Bit mask of PTZ features (bit 2 Monitor Point / Guard, bit 3
     /// calibration; bit 4 digital zoom and bit 6 speed control are
-    /// unverified and unused; see `.plans/reolink-baichuan-calibration-monitor-point.md`).
+    /// unverified and unused).
     #[serde(rename = "ptzControl")]
     pub ptz_control: Option<u32>,
     /// The picture pipeline's generation; 219075 goes with the cameras
@@ -195,6 +202,7 @@ pub struct SupportItem {
 impl Support {
     /// The channels' abilities.
     pub fn into_abilities(self) -> Vec<(u8, crate::client::ChannelAbilities)> {
+        let extern_stream = self.no_extern_stream.as_deref().map(str::trim) == Some("0");
         self.items
             .into_iter()
             .filter_map(|i| {
@@ -220,6 +228,7 @@ impl Support {
                         tracking: physical_ptz,
                         binning: i.new_isp_cfg == Some(219075),
                         pet_label: i.ai_animal_type == Some(0),
+                        extern_stream,
                     },
                 ))
             })
@@ -294,6 +303,12 @@ impl ChannelInfoList {
             })
             .collect()
     }
+}
+
+/// The device's own UID (reply to `MSG_ID_UID`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct Uid {
+    pub uid: Option<CameraUid>,
 }
 
 /// The device's own description of itself (reply to `MSG_ID_VERSION`, or
@@ -400,7 +415,7 @@ pub struct Preview {
 }
 
 /// Describes the payload that follows the payload_offset in a modern
-/// message. We only need `binary_data`/`channel_id` for the MVP (video
+/// message. We only need `binary_data`/`channel_id` so far (video
 /// stream frames); other fields real cameras may send are ignored by serde.
 #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename = "Extension")]
@@ -1257,6 +1272,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_uid_reply_gives_the_devices_uid_and_hides_it_in_debug() {
+        let reply = b"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n<Uid version=\"1.1\">\n\
+                      <uid>9527000EXAMPLE01</uid>\n</Uid>\n</body>\n";
+        let uid = BcXml::from_bytes(reply).unwrap().uid.and_then(|u| u.uid).unwrap();
+        assert_eq!(uid.as_str(), "9527000EXAMPLE01");
+        assert!(!format!("{uid:?}").contains("9527000EXAMPLE01"));
+
+        let empty = b"<body><Uid version=\"1.1\"><uid></uid></Uid></body>";
+        assert!(BcXml::from_bytes(empty).unwrap().uid.and_then(|u| u.uid).is_none_or(|u| u.is_empty()));
+        assert!(BcXml::from_bytes(b"<body></body>").unwrap().uid.is_none());
+    }
+
+    #[test]
     fn login_user_round_trips() {
         let xml = BcXml {
             login_user: Some(LoginUser {
@@ -1300,6 +1328,25 @@ mod channel_info_tests {
         assert_eq!(name.as_deref(), Some("Camera7"));
     }
 
+    /// `noExternStream` 0, as our RLC-520A sends it, means the camera has a third stream; 1, as our RLC-1224A
+    /// sends it, means it has none. Without the element, or with a value we cannot read, we offer none, and the
+    /// rest of the table is still read.
+    #[test]
+    fn support_tells_whether_the_camera_has_a_third_stream() {
+        let abilities = |flag: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" ?><body><Support version="1.1">{flag}
+                <item><chnID>0</chnID></item></Support></body>"#
+            );
+            BcXml::from_bytes(xml.as_bytes()).unwrap().support.unwrap().into_abilities()[0].1
+        };
+        assert!(abilities("<noExternStream>0</noExternStream>").extern_stream);
+        assert!(!abilities("<noExternStream>1</noExternStream>").extern_stream);
+        assert!(!abilities("").extern_stream);
+        assert!(!abilities("<noExternStream></noExternStream>").extern_stream);
+        assert!(!abilities("<noExternStream>yes</noExternStream>").extern_stream);
+    }
+
     #[test]
     fn support_table_gives_each_channels_abilities() {
         let xml = br#"<?xml version="1.0" encoding="UTF-8" ?><body><Support version="1.1">
@@ -1341,8 +1388,7 @@ mod channel_info_tests {
 
     #[test]
     fn monitor_point_reply_gives_state() {
-        // Shape captured from the official app (see
-        // .plans/reolink-baichuan-calibration-monitor-point.md section 7).
+        // Shape captured from the official app.
         let xml = br#"<?xml version="1.0" encoding="UTF-8" ?><body><PtzGuard version="1.1">
             <channelId>0</channelId>
             <timeout>68</timeout>
