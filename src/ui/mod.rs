@@ -13,7 +13,9 @@ pub mod gpu;
 pub mod icon;
 pub mod main_window;
 pub mod playback_driver;
+mod event_thumbnails;
 pub mod playback_page;
+mod clip_scrubber;
 pub mod playback_timeline;
 pub mod product_image;
 pub mod recording_file;
@@ -30,3 +32,11 @@ pub mod video_view;
 mod zoom_picture;
 
 mod multi_view;
+
+mod focus;
+
+pub fn track_focus() {
+    focus::install();
+}
+
+mod volume_control;

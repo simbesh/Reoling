@@ -171,6 +171,7 @@ async fn deferral_notice(
 /// The UI's handle on one device's connection (which lives on its own
 /// thread). Dropping it disconnects.
 pub struct DeviceLink {
+    pub thumbnails: tokio::sync::watch::Sender<Option<super::event_thumbnails::Request>>,
     pub events: async_channel::Receiver<DeviceEvent>,
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     /// Bumped by every playback command except `Month`: lets the device
@@ -188,7 +189,7 @@ impl DeviceLink {
     pub(crate) fn disconnected_for_test() -> Self {
         let (_, events) = async_channel::unbounded();
         let (commands, _) = tokio::sync::mpsc::unbounded_channel();
-        Self { events, commands, playback_gen: Arc::new(AtomicU64::new(0)) }
+        Self { events, commands, playback_gen: Arc::new(AtomicU64::new(0)), thumbnails: tokio::sync::watch::channel(None).0 }
     }
 
     fn next_playback_gen(&self) -> u64 {
@@ -246,6 +247,7 @@ impl DeviceLink {
 
     /// Ends the session: closes the playback on the device, drops the sink.
     pub fn playback_close(&self) {
+        let _ = self.thumbnails.send(None);
         let gen = self.next_playback_gen();
         self.send_playback(PlaybackCommand::Close { gen });
     }
@@ -501,6 +503,7 @@ pub fn spawn_device(
     audio_out: std::sync::Arc<crate::ui::audio::AudioOutput>,
 ) -> DeviceLink {
     let (tx, rx) = async_channel::unbounded();
+    let thumbnails = super::event_thumbnails::spawn(target.clone(), username.clone(), password.clone(), uid_transport, tx.clone());
     let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
     let playback_gen = Arc::new(AtomicU64::new(0));
     let driver_gen = Arc::clone(&playback_gen);
@@ -526,6 +529,7 @@ pub fn spawn_device(
                     return;
                 }
             };
+            client.set_live_timeout_inhibited(super::focus::state());
             match client.login(&username, &password).await {
                 Ok(_) => {}
                 Err(reoling::Error::LoginFailed { code }) => {
@@ -888,7 +892,7 @@ pub fn spawn_device(
         });
     });
 
-    DeviceLink { events: rx, commands, playback_gen }
+    DeviceLink { events: rx, commands, playback_gen, thumbnails }
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ fn main() {
         .build();
 
     app.connect_startup(|_| {
+        ui::track_focus();
         ui::icon::install();
         ui::icon::install_desktop_entry();
         ui::icon::install_appimage_integration();

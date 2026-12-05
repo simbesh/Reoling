@@ -719,10 +719,13 @@ async fn udp_rx_task(
                             // End the connection cleanly rather than
                             // growing memory without bound or silently
                             // corrupting the byte stream by dropping.
-                            let _ = tx
-                                .try_send(Err(Error::ProtocolError(
-                                    "consumer fell too far behind (pending queue over cap)".to_string(),
-                                )));
+                            // The channel is usually full here. Queue the terminal
+                            // error instead of losing its cause to try_send(Full).
+                            // We have already decided to end the transport, so
+                            // continuing the ACK loop is no longer necessary.
+                            report_rx_error(&tx, Error::ProtocolError(
+                                "consumer fell too far behind (pending queue over cap)".to_string(),
+                            )).await;
                             return;
                         }
                         if !flush_pending(&tx, &mut pending, &mut pending_bytes) {
@@ -802,6 +805,12 @@ async fn udp_rx_task(
             }
         }
     }
+}
+
+/// Once the receiver is terminating, preserve its reason even when its data
+/// channel is full. Closing the sender without it would report ConnectionLost.
+async fn report_rx_error(tx: &tokio::sync::mpsc::Sender<crate::Result<Vec<u8>>>, error: Error) {
+    let _ = tx.send(Err(error)).await;
 }
 
 /// Drains as much of `pending` into `tx` as it will immediately accept,
@@ -1326,6 +1335,21 @@ mod tests {
 
         let received = server.await.unwrap();
         assert_eq!(received, bc);
+    }
+
+    #[tokio::test]
+    async fn a_full_receive_channel_preserves_the_terminal_error() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(vec![1, 2, 3])).await.unwrap();
+        let reporting = tokio::spawn(async move {
+            report_rx_error(&tx, Error::ProtocolError("receive queue overflow".into())).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!reporting.is_finished());
+        assert_eq!(rx.recv().await.unwrap().unwrap(), vec![1, 2, 3]);
+        assert!(matches!(rx.recv().await, Some(Err(Error::ProtocolError(reason))) if reason == "receive queue overflow"));
+        reporting.await.unwrap();
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

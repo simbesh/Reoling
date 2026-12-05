@@ -19,8 +19,8 @@ use std::rc::Rc;
 /// recording that holds the start).
 const LENGTHS: [(&str, Option<i64>); 5] =
     [("30 s", Some(30)), ("1 min", Some(60)), ("5 min", Some(300)), ("15 min", Some(900)), ("Whole recording", None)];
-/// The choice offered: "1 min".
-const DEFAULT_LENGTH: usize = 1;
+/// The choice offered: the entire recording containing the selected time.
+const DEFAULT_LENGTH: usize = 4;
 
 /// Wider than the usual dialog: the file's name has to fit.
 const WIDTH: i32 = 440;
@@ -206,7 +206,7 @@ pub fn open(
     let chosen = {
         let (setup, start, length, stream) = (Rc::clone(&setup), start.clone(), length.clone(), stream.clone());
         Rc::new(move || {
-            let duration = LENGTHS.get(length.selected() as usize).map_or(Some(60), |(_, d)| *d);
+            let duration = LENGTHS.get(length.selected() as usize).unwrap_or(&LENGTHS[DEFAULT_LENGTH]).1;
             let stream = STREAMS.get(stream.selected() as usize).copied().unwrap_or(setup.stream);
             (start.text().to_string(), duration, stream)
         })
@@ -340,8 +340,8 @@ mod tests {
     }
 
     #[test]
-    fn the_length_choices_default_to_a_minute() {
-        assert_eq!(LENGTHS[DEFAULT_LENGTH], ("1 min", Some(60)));
+    fn the_length_choices_default_to_the_whole_recording() {
+        assert_eq!(LENGTHS[DEFAULT_LENGTH], ("Whole recording", None));
         let labels: Vec<&str> = LENGTHS.iter().map(|(label, _)| *label).collect();
         assert_eq!(labels, ["30 s", "1 min", "5 min", "15 min", "Whole recording"]);
         assert_eq!(LENGTHS.last().map(|(_, d)| *d), Some(None));

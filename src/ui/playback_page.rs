@@ -169,6 +169,8 @@ pub enum Readiness {
 }
 
 pub struct Handlers {
+    /// Reconnect a lost device when the user selects recorded footage.
+    pub reconnect: Box<dyn Fn(&str)>,
     /// Runs `f` with device `key`'s link, if it has one.
     pub with_link: Box<dyn Fn(&str, &dyn Fn(&DeviceLink))>,
     /// Device `key`'s name and the name of its camera on `channel`, for a
@@ -268,7 +270,35 @@ fn progress_of(bytes: u64, estimate: Option<u64>) -> (String, Option<f64>) {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct CardKey {
+    at: CivilTime,
+    file: FileSpan,
+    kinds: Vec<String>,
+    label: String,
+}
+
+struct EventCard {
+    key: CardKey,
+    at: CivilTime,
+    requested: Cell<bool>,
+    start: f64,
+    end: f64,
+    button: Button,
+    picture: gtk4::DrawingArea,
+    preview: Rc<RefCell<Option<gtk4::gdk_pixbuf::Pixbuf>>>,
+    placeholder: Label,
+}
+
 pub struct PlaybackPage {
+    scrubber: Rc<super::clip_scrubber::ClipScrubber>,
+    carousel: gtk4::ScrolledWindow,
+    cards_row: GtkBox,
+    cards: RefCell<Vec<EventCard>>,
+    thumbnail_revision: Cell<u64>,
+    selected_card: Cell<Option<usize>>,
+    thumbnails_pending: Cell<usize>,
+    carousel_interaction: Rc<Cell<Option<Instant>>>,
     root: GtkBox,
     video: Rc<VideoView>,
     timeline: Rc<PlaybackTimeline>,
@@ -395,6 +425,8 @@ impl PlaybackPage {
         notice.set_visible(false);
         notice.set_can_target(false);
         overlay.add_overlay(&notice);
+        let scrubber = super::clip_scrubber::ClipScrubber::new();
+        overlay.add_overlay(scrubber.widget());
 
         // The day's timeline.
         let timeline = PlaybackTimeline::new();
@@ -495,13 +527,37 @@ impl PlaybackPage {
         download_row.append(&download_dismiss);
         download_row.set_visible(false);
 
+        let css = gtk4::CssProvider::new();
+        css.load_from_data(
+            ".event-card { padding: 3px; border: 2px solid transparent; border-radius: 8px; background: @theme_bg_color; }
+             .event-card.active-event { border-color: #3584e4; }");
+        if let Some(display) = gtk4::gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(&display, &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        let cards_row = GtkBox::new(Orientation::Horizontal, 10);
+        cards_row.set_margin_start(8);
+        cards_row.set_margin_end(8);
+        let carousel = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .min_content_height(164).max_content_height(164).vexpand(false).child(&cards_row).build();
+        carousel.set_visible(true);
+        let carousel_interaction = Rc::new(Cell::new(None));
+        install_carousel_drag(&carousel, &carousel_interaction);
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.append(&overlay);
+        timeline_row.set_vexpand(false);
+        controls.set_vexpand(false);
+        download_row.set_vexpand(false);
+        root.append(&carousel);
         root.append(&timeline_row);
         root.append(&controls);
         root.append(&download_row);
 
         let this = Rc::new(Self {
+            scrubber,
+            carousel, carousel_interaction, cards_row, cards: RefCell::new(Vec::new()),
+            thumbnail_revision: Cell::new(0), selected_card: Cell::new(None), thumbnails_pending: Cell::new(0),
             root,
             video,
             timeline,
@@ -569,6 +625,22 @@ impl PlaybackPage {
     }
 
     fn wire(self: &Rc<Self>) {
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        click.set_name(Some("playback-video-toggle"));
+        let weak = Rc::downgrade(self);
+        // Attach to the picture, not its overlay: the scrub bar owns its
+        // clicks. Zoom-panning claims the sequence and cancels this click.
+        click.connect_released(move |_, presses, _, _| {
+            if presses == 1 {
+                if let Some(page) = weak.upgrade() { page.toggle_play(); }
+            }
+        });
+        self.video.widget().add_controller(click);
+        let weak = Rc::downgrade(self);
+        self.scrubber.connect_seek(move |seconds| {
+            if let Some(page) = weak.upgrade() { page.seek_to(seconds); }
+        });
         let weak = Rc::downgrade(self);
         self.timeline.connect_seek_requested(move |seconds| {
             if let Some(p) = weak.upgrade() {
@@ -862,6 +934,21 @@ impl PlaybackPage {
             return;
         }
         match event {
+            PlaybackEvent::Thumbnail { session, revision, at, jpeg } => {
+                if session != self.session.get() || revision != self.thumbnail_revision.get() { return; }
+                self.thumbnails_pending.set(self.thumbnails_pending.get().saturating_sub(1));
+                for card in self.cards.borrow().iter().filter(|card| card.at == at) {
+                    let preview = jpeg.as_ref().and_then(|bytes|
+                        gtk4::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(bytes.clone())).ok());
+                    if let Some(preview) = preview {
+                        *card.preview.borrow_mut() = Some(preview);
+                        card.picture.queue_draw();
+                        card.placeholder.set_visible(false);
+                    } else {
+                        card.placeholder.set_text("Preview unavailable");
+                    }
+                }
+            }
             PlaybackEvent::Month { channel, year, month, days } => self.month_answer(channel, year, month, days),
             PlaybackEvent::Day { session, stream, files, .. } => {
                 if session == self.session.get() && stream == self.want_stream.get() {
@@ -939,6 +1026,9 @@ impl PlaybackPage {
     /// Forgets the session: its events are stale from now on, the picture
     /// and the timeline are cleared.
     fn clear_session(&self) {
+        self.scrubber.update(None, 0.0);
+        self.send(|link| { let _ = link.thumbnails.send(None); });
+        self.clear_cards();
         self.auto_latest.set(false);
         self.session.set(self.session.get() + 1);
         self.day.set(None);
@@ -966,13 +1056,44 @@ impl PlaybackPage {
     /// day, else the latest recorded day.
     fn start(self: &Rc<Self>) {
         if let Some(remembered) = self.remembered.take() {
-            self.open_day(remembered.day);
-            self.restore.set(Some(remembered));
+            if self.day.get() == Some(remembered.day) && self.has_files() {
+                self.resume_session(remembered);
+            } else {
+                self.open_day(remembered.day);
+                self.restore.set(Some(remembered));
+            }
         } else if let Some(day) = self.day.get() {
             self.open_day(day);
         } else {
             self.start_default();
         }
+    }
+
+    /// A new connection needs its own recording IDs, but the visible day,
+    /// timeline viewport, frozen video and cached previews remain valid.
+    fn resume_session(self: &Rc<Self>, remembered: Remembered) {
+        let Some((_, channel)) = self.device.borrow().clone() else { return };
+        self.auto_latest.set(false);
+        self.restore.set(Some(remembered));
+        self.command_gen.set(0);
+        *self.last_error.borrow_mut() = None;
+        if let Some(at) = remembered.position {
+            self.pending_seek.set(Some(PendingSeek {
+                seconds: seconds_of_day(timeline_of(at), remembered.day), at, since: Instant::now(),
+            }));
+        }
+        for card in self.cards.borrow().iter() {
+            if card.preview.borrow().is_none() {
+                card.requested.set(false);
+                card.placeholder.set_text("Loading preview…");
+            }
+        }
+        self.ensure_timer();
+        self.send(|link| {
+            link.playback_day(self.session.get(), channel, remembered.day, self.want_stream.get());
+            if self.want_speed.get() != ReplaySpeed::X1 { link.playback_speed(self.want_speed.get()); }
+        });
+        self.refresh();
     }
 
     /// Looks for the latest recorded day, starting with the host's month
@@ -1029,6 +1150,14 @@ impl PlaybackPage {
             }
         }
         self.video.freeze();
+        self.send(|link| { let _ = link.thumbnails.send(None); });
+        self.thumbnails_pending.set(0);
+        // A lost connection must not discard previews already received.
+        for card in self.cards.borrow().iter() {
+            if card.preview.borrow().is_none() {
+                card.placeholder.set_text("Connection lost");
+            }
+        }
         self.stop_timer();
         self.readiness.set(Readiness::Connecting);
         // Nothing more comes from that connection; a new one starts anew.
@@ -1039,8 +1168,7 @@ impl PlaybackPage {
         self.restore.set(None);
         self.playing.set(false);
         self.command_gen.set(0);
-        self.forget_marks();
-        self.months.borrow_mut().retain(|(k, ..), _| k != key);
+        self.asked.borrow_mut().clear();
         // A download went with the connection (its partial file is
         // removed there); its row would wait for an end that never comes.
         if self.download_running() {
@@ -1060,10 +1188,21 @@ impl PlaybackPage {
         let Some(day) = self.day.get() else { return };
         // A day listed without recordings has nothing to play (the page says
         // so already); while it is still being listed, the seek goes out.
-        if !self.is_ready() || matches!(&*self.files.borrow(), Some(Ok(files)) if files.is_empty()) {
+        let at = civil_at(day, seconds);
+        if !self.is_ready() {
+            let Some(key) = self.device_key() else { return };
+            self.remembered.set(Some(Remembered { day, position: Some(at), was_playing: true }));
+            self.timeline.set_position(Some(seconds));
+            self.time.set_text(&time_text(at));
+            *self.lost.borrow_mut() = None;
+            self.refresh();
+            (self.handlers.reconnect)(&key);
             return;
         }
-        let at = civil_at(day, seconds);
+        if matches!(&*self.files.borrow(), Some(Ok(files)) if files.is_empty()) { return; }
+        if self.restore.get().is_some() {
+            self.restore.set(Some(Remembered { day, position: Some(at), was_playing: true }));
+        }
         self.pending_seek.set(Some(PendingSeek { seconds, at, since: Instant::now() }));
         self.timeline.set_position(Some(seconds));
         self.time.set_text(&time_text(at));
@@ -1100,6 +1239,8 @@ impl PlaybackPage {
     /// timeline keeps the old ones until they come.
     fn stream_chosen(&self, stream: RecordStream) {
         self.auto_latest.set(false);
+        self.send(|link| { let _ = link.thumbnails.send(None); });
+        self.clear_cards();
         self.want_stream.set(stream);
         if self.is_ready() && self.day.get().is_some() {
             self.send(|link| link.playback_stream(stream));
@@ -1108,12 +1249,21 @@ impl PlaybackPage {
 
     fn day_answer(self: &Rc<Self>, files: Result<Vec<FileSpan>, String>) {
         let Some(day) = self.day.get() else { return };
+        if let Err(error) = &files {
+            if self.has_files() {
+                self.notify(&format!("Could not refresh recordings: {error}"));
+                self.restore.set(None);
+                self.refresh();
+                return;
+            }
+        }
         if let Ok(files) = &files {
             self.timeline.set_files(&spans_of(files, day));
         }
         let listed = files.as_ref().is_ok_and(|files| !files.is_empty());
         *self.files.borrow_mut() = Some(files);
         self.files_stream.set(self.want_stream.get());
+        self.show_events();
         if let Some(back) = self.restore.take() {
             // Back after a lost connection: where it was, as it was.
             if let (Some(at), true) = (back.position, listed) {
@@ -1167,6 +1317,10 @@ impl PlaybackPage {
             if !self.events_failed.replace(true) {
                 self.notify(&format!("Could not list the events: {e}"));
             }
+            if matches!(&*self.events.borrow(), Some(Ok(_))) {
+                self.refresh();
+                return;
+            }
         }
         *self.events.borrow_mut() = Some(events);
         self.show_events();
@@ -1208,6 +1362,124 @@ impl PlaybackPage {
             _ => Vec::new(),
         };
         self.timeline.set_events(&shown);
+        let files = self.files.borrow();
+        let Some(Ok(files)) = files.as_ref() else { return };
+        let keys: Vec<_> = shown.into_iter().filter_map(|event| {
+            let at = civil_at(day, event.start);
+            let file = *clip_for_event(files, at)?;
+            Some(CardKey { at, file, kinds: event.kinds, label: event.label })
+        }).collect();
+        if self.cards.borrow().iter().map(|card| &card.key).eq(keys.iter()) { return; }
+        let cached: Vec<_> = self.cards.borrow().iter().filter_map(|card|
+            card.preview.borrow().clone().map(|preview| (card.at, preview))).collect();
+        let scroll = self.carousel.hadjustment().value();
+        self.clear_cards();
+        let mut cards = self.cards.borrow_mut();
+        for key in keys {
+            let at = key.at;
+            let file = &key.file;
+            let start = seconds_of_day(timeline_of(file.start), day);
+            let end = seconds_of_day(timeline_of(file.end), day);
+            let picture = gtk4::DrawingArea::new();
+            picture.set_content_width(200);
+            picture.set_content_height(112);
+            picture.set_vexpand(true);
+            let preview: Rc<RefCell<Option<gtk4::gdk_pixbuf::Pixbuf>>> = Rc::new(RefCell::new(None));
+            let pixels = Rc::clone(&preview);
+            picture.set_draw_func(move |_, cr, width, height| {
+                use gtk4::gdk::prelude::GdkCairoContextExt;
+                if let Some(image) = pixels.borrow().as_ref() {
+                    let scale = cover_scale(width as f64, height as f64, image.width() as f64, image.height() as f64);
+                    cr.translate((width as f64 - image.width() as f64 * scale) / 2.0,
+                        (height as f64 - image.height() as f64 * scale) / 2.0);
+                    cr.scale(scale, scale);
+                    cr.set_source_pixbuf(image, 0.0, 0.0);
+                    let _ = cr.paint();
+                }
+            });
+            let image = Overlay::new();
+            image.set_vexpand(true);
+            image.set_child(Some(&picture));
+            let placeholder = Label::new(Some("Loading preview…"));
+            placeholder.add_css_class("dim-label");
+            image.add_overlay(&placeholder);
+            let icon = gtk4::DrawingArea::new();
+            let kinds = key.kinds.clone();
+            icon.set_content_width(18 * kinds.len().max(1) as i32);
+            icon.set_content_height(18);
+            icon.set_halign(gtk4::Align::End);
+            icon.set_valign(gtk4::Align::Start);
+            icon.set_margin_top(3);
+            icon.set_margin_end(3);
+            icon.set_draw_func(move |_, cr, _, _| {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                for kind in &kinds {
+                    let _ = cr.save();
+                    cr.translate(1.0, 1.0);
+                    cr.scale(16.0 / 24.0, 16.0 / 24.0);
+                    super::detections::draw_event(cr, kind);
+                    let _ = cr.restore();
+                    cr.translate(18.0, 0.0);
+                }
+            });
+            image.add_overlay(&icon);
+            let duration = Label::new(Some(&clip_duration(file)));
+            duration.add_css_class("osd");
+            duration.set_halign(gtk4::Align::Start);
+            duration.set_valign(gtk4::Align::End);
+            image.add_overlay(&duration);
+            let content = GtkBox::new(Orientation::Vertical, 4);
+            content.append(&image);
+            let time = Label::new(Some(&format!("{:02}:{:02}:{:02}", file.start.hour, file.start.minute, file.start.second)));
+            time.set_xalign(0.0);
+            content.append(&time);
+            let button = Button::new();
+            button.set_child(Some(&content));
+            button.add_css_class("event-card");
+            button.set_tooltip_text(Some(&format!("{} at {} · Play clip from {}", key.label, time_text(at), time_text(file.start))));
+            let timeline = Rc::clone(&self.timeline);
+            button.connect_clicked(move |_| timeline.request_seek(start.max(0.0)));
+            self.cards_row.append(&button);
+            if let Some((_, loaded)) = cached.iter().find(|(time, _)| *time == at) {
+                *preview.borrow_mut() = Some(loaded.clone());
+                placeholder.set_visible(false);
+            }
+            let requested = Cell::new(preview.borrow().is_some());
+            cards.push(EventCard { key, at, requested, start, end, button, picture, preview, placeholder });
+        }
+        self.carousel.set_visible(true);
+        self.carousel.hadjustment().set_value(scroll);
+    }
+
+    fn clear_cards(&self) {
+        self.send(|link| { let _ = link.thumbnails.send(None); });
+        self.thumbnail_revision.set(self.thumbnail_revision.get() + 1);
+        self.thumbnails_pending.set(0);
+        self.selected_card.set(None);
+        self.cards.borrow_mut().clear();
+        while let Some(child) = self.cards_row.first_child() { self.cards_row.remove(&child); }
+        self.carousel.set_visible(true);
+    }
+
+    // Re-evaluate visibility after each completed preview. Never queue offscreen
+    // cards; the newest visible event gets the next request.
+    fn load_visible_thumbnails(&self, day: CivilTime) {
+        if self.thumbnails_pending.get() != 0 || !self.is_ready() || !self.carousel.is_mapped() { return; }
+        let adj = self.carousel.hadjustment();
+        if adj.page_size() <= 0.0 { return; }
+        let times: Vec<_> = self.cards.borrow().iter().rev().filter(|card| {
+            let rect = card.button.allocation();
+            !card.requested.get() && visible_card(f64::from(rect.x()), f64::from(rect.width()),
+                adj.value(), adj.page_size())
+        }).take(1).map(|card| { card.requested.set(true); card.at }).collect();
+        if times.is_empty() { return; }
+        self.thumbnails_pending.set(times.len());
+        if let Some((_, channel)) = self.device.borrow().as_ref() {
+            let request = super::event_thumbnails::Request {
+                session: self.session.get(), revision: self.thumbnail_revision.get(), channel: *channel, day, times,
+            };
+            self.send(|link| { let _ = link.thumbnails.send(Some(request.clone())); });
+        }
     }
 
     /// Whether the filter admits any of the day's events.
@@ -1388,6 +1660,31 @@ impl PlaybackPage {
         let Some(day) = self.day.get() else { return };
         let position = self.screen_position(day);
         self.timeline.set_position(position.map(|(seconds, _)| seconds));
+        let cards = self.cards.borrow();
+        let selected = position.and_then(|(seconds, _)| cards.iter().enumerate()
+            .filter(|(_, card)| seconds >= card.start && seconds < card.end)
+            .min_by(|(_, a), (_, b)| {
+                let distance = |card: &EventCard| (seconds_of_day(timeline_of(card.at), day) - seconds).abs();
+                distance(a).total_cmp(&distance(b))
+            }).map(|(index, _)| index));
+        if self.selected_card.replace(selected) != selected {
+            for (index, card) in cards.iter().enumerate() {
+                if Some(index) == selected {
+                    card.button.add_css_class("active-event");
+                    let adj = self.carousel.hadjustment();
+                    let allocation = card.button.allocation();
+                    let x = f64::from(allocation.x());
+                    let right = x + f64::from(allocation.width());
+                    let follow = self.carousel_interaction.get().map_or(true, |at| at.elapsed() >= Duration::from_secs(5));
+                    if follow && (x < adj.value() || right > adj.value() + adj.page_size()) {
+                        adj.set_value((x - (adj.page_size() - f64::from(allocation.width())) / 2.0)
+                            .clamp(adj.lower(), (adj.upper() - adj.page_size()).max(adj.lower())));
+                    }
+                } else { card.button.remove_css_class("active-event"); }
+            }
+        }
+        drop(cards);
+        self.load_visible_thumbnails(day);
         let text = position.map(|(_, at)| time_text(at)).unwrap_or_default();
         if self.time.text() != text {
             self.time.set_text(&text);
@@ -1395,10 +1692,30 @@ impl PlaybackPage {
         self.refresh();
     }
 
+    fn refresh_scrubber(&self) {
+        let Some(day) = self.day.get() else { self.scrubber.update(None, 0.0); return };
+        let position = self.screen_position(day).map(|(seconds, _)| seconds);
+        let files = self.files.borrow();
+        let clip = files.as_ref().and_then(|result| result.as_ref().ok()).and_then(|files| {
+            let at = position.map(|seconds| civil_at(day, seconds));
+            let file = at.and_then(|at| clip_for_event(files, at)).or_else(|| {
+                self.state.borrow().as_ref().and_then(|state| state.file).and_then(|i| files.get(i))
+            })?;
+            Some(super::clip_scrubber::ClipRange {
+                start: seconds_of_day(timeline_of(file.start), day).max(0.0),
+                end: seconds_of_day(timeline_of(file.end), day).min(86400.0),
+            })
+        });
+        self.scrubber.update(clip, position.unwrap_or(0.0));
+    }
+
     /// Where the picture is (seconds of `day`, and the device-local time):
     /// a seek not taken up yet, else the footage on screen, else the
     /// player's last target.
     fn screen_position(&self, day: CivilTime) -> Option<(f64, CivilTime)> {
+        if let Some(at) = self.restore.get().and_then(|back| back.position) {
+            return Some((seconds_of_day(timeline_of(at), day), at));
+        }
         if let Some(seek) = self.pending_seek.get() {
             if seek.since.elapsed() < SEEK_HOLD {
                 return Some((seek.seconds, seek.at));
@@ -1429,6 +1746,7 @@ impl PlaybackPage {
     /// Brings the controls, the spinner and the message in line with the
     /// page's state.
     fn refresh(&self) {
+        self.refresh_scrubber();
         let ready = self.is_ready();
         let has_day = self.day.get().is_some();
         let has_files = self.has_files();
@@ -1978,6 +2296,7 @@ mod tests {
     fn default_playback_waits_for_both_answers_and_respects_manual_seeks() {
         gtk4::init().unwrap();
         let page = PlaybackPage::new(Rc::new(VideoView::new()), Handlers {
+            reconnect: Box::new(|_| {}),
             with_link: Box::new(|_, _| {}), names: Box::new(|_, _| (String::new(), String::new())),
             download_dir: Box::new(|| None), set_download_dir: Box::new(|_| {}),
         });
@@ -2009,6 +2328,166 @@ mod tests {
         page.day_answer(files());
         page.events_answer(Err("events unavailable".into()));
         assert_eq!(page.pending_seek.get().unwrap().seconds, 86_339.0);
+        page.open_day(t(19, 0, 0, 0));
+        page.day_answer(Ok(vec![span(t(19, 8, 30, 1), t(19, 8, 30, 25))]));
+        page.events_answer(Ok(vec![event(t(19, 8, 30, 7), 10, &["people", "md"])]));
+        let button = {
+            let cards = page.cards.borrow();
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].at, t(19, 8, 30, 7));
+            assert_eq!(cards[0].start, 30_601.0);
+            cards[0].button.clone()
+        };
+        button.emit_clicked();
+        assert_eq!(page.pending_seek.get().unwrap().seconds, 30_601.0);
+        let controllers = page.video.widget().observe_controllers();
+        let click = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
+            .filter_map(|controller| controller.downcast::<gtk4::GestureClick>().ok())
+            .find(|click| click.name().as_deref() == Some("playback-video-toggle")).unwrap();
+        click.emit_by_name::<()>("released", &[&1i32, &100.0f64, &100.0f64]);
+        assert!(!page.playing.get(), "clicking the playing video pauses it");
+        click.emit_by_name::<()>("released", &[&1i32, &100.0f64, &100.0f64]);
+        assert!(page.playing.get(), "clicking the paused video resumes it");
+        click.emit_by_name::<()>("released", &[&2i32, &100.0f64, &100.0f64]);
+        assert!(page.playing.get(), "a multi-click release does not toggle again");
+        page.on_event("test", PlaybackEvent::Thumbnail {
+            session: page.session.get(), revision: page.thumbnail_revision.get() - 1,
+            at: t(19, 8, 30, 7), jpeg: None,
+        });
+        assert_eq!(page.cards.borrow()[0].placeholder.text(), "Loading preview…");
+        page.filter_chosen(EventFilter::Animal);
+        assert!(page.cards.borrow().is_empty());
+        page.leave();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn carousel_scrolls_and_requests_only_the_newest_visible_preview() {
+        gtk4::init().unwrap();
+        let reconnects = Rc::new(Cell::new(0));
+        let retried = Rc::clone(&reconnects);
+        let page = PlaybackPage::new(Rc::new(VideoView::new()), Handlers {
+            reconnect: Box::new(move |_| retried.set(retried.get() + 1)),
+            with_link: Box::new(|_, _| {}), names: Box::new(|_, _| (String::new(), String::new())),
+            download_dir: Box::new(|| None), set_download_dir: Box::new(|_| {}),
+        });
+        page.shown.set(true);
+        page.readiness.set(Readiness::Ready);
+        page.device.replace(Some(("test".into(), 0)));
+        let day = t(19, 0, 0, 0);
+        page.day.set(Some(day));
+        page.timeline.set_day(Some((day.year, day.month, day.day)));
+        let clips: Vec<_> = (0..10).map(|i| span(t(19, 8, i, 0), t(19, 8, i, 30))).collect();
+        page.files.replace(Some(Ok(clips.clone())));
+        page.events_answer(Ok((0..10).map(|i| event(t(19, 8, i, 0), 10, &["md"])).collect()));
+        page.load_visible_thumbnails(day);
+        assert_eq!(page.thumbnails_pending.get(), 0, "unmapped cards are not visible");
+        let window = gtk4::Window::builder().child(&page.root).default_width(1000).default_height(600).build();
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..100 {
+            while context.pending() { context.iteration(false); }
+            if page.carousel.width() > 0 { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        page.root.allocate(1000, 700, -1, None);
+        let carousel_height = page.carousel.height();
+        assert!(carousel_height <= 180, "the carousel must not take the video's free space");
+        assert!(!page.carousel.compute_expand(Orientation::Vertical));
+        assert!(page.video.widget().height() > 300, "the empty video reserves the remaining space");
+        let sample = gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 4, 3).unwrap();
+        page.video.widget().set_paintable(Some(&gtk4::gdk::Texture::for_pixbuf(&sample)));
+        page.root.allocate(1000, 700, -1, None);
+        assert_eq!(page.carousel.height(), carousel_height, "the first frame does not move the bottom panel");
+        page.video.widget().set_paintable(None::<&gtk4::gdk::Paintable>);
+        page.root.allocate(1000, 700, -1, None);
+        assert_eq!(page.carousel.height(), carousel_height);
+        page.carousel.allocate(600, 164, -1, None);
+        let adj = page.carousel.hadjustment();
+        adj.set_value(0.0);
+        let newest_visible = page.cards.borrow().iter().rposition(|card| {
+            let rect = card.button.allocation();
+            visible_card(rect.x() as f64, rect.width() as f64, adj.value(), adj.page_size())
+        }).unwrap();
+        assert!(newest_visible < 9, "offscreen cards exist");
+        page.load_visible_thumbnails(day);
+        assert_eq!(page.thumbnails_pending.get(), 1);
+        assert!(page.cards.borrow()[newest_visible].requested.get());
+        assert_eq!(page.cards.borrow().iter().filter(|c| c.requested.get()).count(), 1);
+        page.load_visible_thumbnails(day);
+        assert_eq!(page.cards.borrow().iter().filter(|c| c.requested.get()).count(), 1,
+            "only one request may run at a time");
+        let at = page.cards.borrow()[newest_visible].at;
+        page.on_event("test", PlaybackEvent::Thumbnail { session: page.session.get(),
+            revision: page.thumbnail_revision.get(), at, jpeg: None });
+        // Move the viewport before requesting again; old visible cards must not be queued.
+        adj.set_value(adj.upper() - adj.page_size());
+        page.load_visible_thumbnails(day);
+        assert!(page.cards.borrow()[9].requested.get());
+        assert_eq!(page.cards.borrow().iter().filter(|c| c.requested.get()).count(), 2);
+        let controllers = page.carousel.observe_controllers();
+        let scroll = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
+            .filter_map(|item| item.downcast::<gtk4::EventControllerScroll>().ok())
+            .find(|controller| controller.name().as_deref() == Some("carousel-scroll")).unwrap();
+        adj.set_value(100.0);
+        assert!(scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));
+        assert!(adj.value() > 100.0, "wheel down scrolls right");
+        assert!(scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &-1.0_f64]));
+        assert!((adj.value() - 100.0).abs() < 1e-6, "wheel up scrolls left");
+        assert!(page.carousel_interaction.get().is_some());
+        assert!(!scroll.emit_by_name::<bool>("scroll", &[&1.0_f64, &0.0_f64]),
+            "horizontal scrolling stays native");
+        scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &-1000.0_f64]);
+        assert_eq!(adj.value(), adj.lower());
+        scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1000.0_f64]);
+        assert_eq!(adj.value(), adj.upper() - adj.page_size());
+        let drag = (0..controllers.n_items()).filter_map(|i| controllers.item(i))
+            .filter_map(|item| item.downcast::<gtk4::GestureDrag>().ok())
+            .find(|gesture| gesture.name().as_deref() == Some("carousel-drag")).unwrap();
+        adj.set_value(100.0);
+        drag.emit_by_name::<()>("drag-begin", &[&20.0_f64, &20.0_f64]);
+        drag.emit_by_name::<()>("drag-update", &[&3.0_f64, &0.0_f64]);
+        assert_eq!(adj.value(), 100.0, "a click does not scroll");
+        drag.emit_by_name::<()>("drag-update", &[&40.0_f64, &0.0_f64]);
+        assert_eq!(adj.value(), 60.0);
+        drag.emit_by_name::<()>("drag-update", &[&0.0_f64, &0.0_f64]);
+        assert_eq!(adj.value(), 100.0, "drag offsets are relative to the press");
+        let preview = gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 2, 2).unwrap();
+        *page.cards.borrow()[0].preview.borrow_mut() = Some(preview.clone());
+        page.timeline.show_recent_hour(30_000.0);
+        let viewport = page.timeline.view_range();
+        let card_before = page.cards.borrow()[0].button.clone();
+        let revision = page.thumbnail_revision.get();
+        page.device_lost("test", "connection lost");
+        assert_eq!(page.cards.borrow().len(), 10, "disconnects retain the event cards");
+        assert_eq!(page.cards.borrow()[0].preview.borrow().as_ref(), Some(&preview));
+        assert!(page.cards.borrow()[0].button.is_sensitive());
+        assert_eq!(page.thumbnails_pending.get(), 0);
+        let button = page.cards.borrow()[0].button.clone();
+        button.emit_clicked();
+        assert_eq!(reconnects.get(), 1);
+        assert_eq!(page.remembered.get().unwrap().position, Some(clips[0].start));
+        assert!(page.remembered.get().unwrap().was_playing);
+        let latest = page.cards.borrow()[9].button.clone();
+        latest.emit_clicked();
+        assert_eq!(reconnects.get(), 2);
+        page.set_readiness("test", Readiness::Ready);
+        assert_eq!(page.cards.borrow()[0].button, card_before, "reconnecting does not rebuild cards");
+        assert_eq!(page.timeline.view_range(), viewport);
+        assert_eq!(adj.value(), 100.0);
+        // A newer click during the background index refresh supersedes the retry target.
+        let during_refresh = page.cards.borrow()[5].button.clone();
+        during_refresh.emit_clicked();
+        let selected_start = clips[5].start;
+        page.day_answer(Ok(clips));
+        page.events_answer(Ok((0..10).map(|i| event(t(19, 8, i, 0), 10, &["md"])).collect()));
+        assert_eq!(page.pending_seek.get().unwrap().at, selected_start, "reconnection plays the latest selection");
+        assert_eq!(page.cards.borrow()[0].button, card_before, "unchanged refresh results retain widgets");
+        assert_eq!(page.cards.borrow()[0].preview.borrow().as_ref(), Some(&preview));
+        assert_eq!(page.thumbnail_revision.get(), revision);
+        assert_eq!(page.timeline.view_range(), viewport);
+        assert_eq!(adj.value(), 100.0);
+        window.close();
         page.leave();
     }
 
@@ -2362,4 +2841,94 @@ mod tests {
         assert_eq!(stream_index(RecordStream::Sub), 1);
         assert_eq!((stream_label(RecordStream::Main), stream_label(RecordStream::Sub)), ("Main stream", "Sub stream"));
     }
+}
+
+/// The clip label and duration always come from the recording, not the detection window.
+fn clip_for_event(files: &[FileSpan], at: CivilTime) -> Option<&FileSpan> {
+    files.iter().rev().find(|file| file.start <= at && at < file.end).filter(|file| !file.encrypted)
+}
+
+fn clip_duration(file: &FileSpan) -> String {
+    let seconds = (file.end.to_epoch_seconds() - file.start.to_epoch_seconds()).max(0);
+    if seconds >= 3600 { format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60) }
+    else { format!("{:02}:{:02}", seconds / 60, seconds % 60) }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+    #[test]
+    fn preview_visibility_and_cover_fit_exclude_padding() {
+        assert!(!visible_card(0.0, 200.0, 200.0, 600.0));
+        assert!(!visible_card(800.0, 200.0, 200.0, 600.0));
+        assert!(visible_card(790.0, 200.0, 200.0, 600.0));
+        assert!(!visible_card(0.0, 0.0, 0.0, 600.0));
+        let scale = cover_scale(200.0, 150.0, 240.0, 135.0);
+        assert!(240.0 * scale >= 200.0 && 135.0 * scale >= 150.0);
+        assert!((135.0 * scale - 150.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn clip_metadata_is_separate_from_event_time_and_handles_midnight() {
+        let start = CivilTime::new(2026, 11, 3, 23, 59, 50);
+        let file = FileSpan { start, end: start.add_seconds(24), encrypted: false };
+        let files = [file];
+        assert_eq!(clip_for_event(&files, start.add_seconds(6)), Some(&file));
+        assert_eq!(clip_duration(&file), "00:24");
+        assert_eq!(clip_for_event(&files, file.end), None);
+        assert_eq!(clip_for_event(&files, start.add_seconds(-1)), None);
+    }
+}
+
+fn visible_card(x: f64, width: f64, left: f64, viewport: f64) -> bool {
+    width > 0.0 && viewport > 0.0 && x + width > left && x < left + viewport
+}
+
+fn cover_scale(width: f64, height: f64, image_width: f64, image_height: f64) -> f64 {
+    (width / image_width).max(height / image_height)
+}
+
+fn install_carousel_drag(carousel: &gtk4::ScrolledWindow, interaction: &Rc<Cell<Option<Instant>>>) {
+    let drag = gtk4::GestureDrag::new();
+    drag.set_button(1);
+    drag.set_name(Some("carousel-drag"));
+    drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let origin = Rc::new(Cell::new(0.0));
+    let dragging = Rc::new(Cell::new(false));
+    let adjustment = carousel.hadjustment();
+    let start = Rc::clone(&origin);
+    let started = Rc::clone(&dragging);
+    drag.connect_drag_begin(move |_, _, _| {
+        started.set(false);
+        start.set(adjustment.value());
+    });
+    let adjustment = carousel.hadjustment();
+    let last = Rc::clone(interaction);
+    drag.connect_drag_update(move |gesture, dx, _| {
+        if dx.abs() < 8.0 && !dragging.get() { return; }
+        dragging.set(true);
+        // Claim only after movement so a stationary press still clicks its card.
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        last.set(Some(Instant::now()));
+        adjustment.set_value((origin.get() - dx).clamp(adjustment.lower(),
+            (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+    });
+    carousel.add_controller(drag);
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    scroll.set_name(Some("carousel-scroll"));
+    scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let last = Rc::clone(interaction);
+    let adjustment = carousel.hadjustment();
+    scroll.connect_scroll(move |_, dx, dy| {
+        last.set(Some(Instant::now()));
+        // Keep native horizontal scrolling; route vertical wheel motion along the cards.
+        if dy == 0.0 || dx.abs() > dy.abs() {
+            return glib::Propagation::Proceed;
+        }
+        let step = adjustment.page_size().powf(2.0 / 3.0);
+        adjustment.set_value((adjustment.value() + dy * step).clamp(adjustment.lower(),
+            (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+        glib::Propagation::Stop
+    });
+    carousel.add_controller(scroll);
 }

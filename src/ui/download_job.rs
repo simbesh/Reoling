@@ -210,6 +210,7 @@ impl DownloadJob {
             }
         };
         let estimate = stream.estimate.filter(|&e| e > 0);
+        eprintln!("download session {}: started channel {}, estimate {estimate:?} bytes", request.session, request.channel);
         let started = DownloadEvent::Started {
             session: request.session,
             name: name.clone(),
@@ -247,12 +248,15 @@ impl DownloadJob {
     /// to the file, progress passed on. `Some` once the data have ended.
     pub(crate) async fn on_unit(&mut self, item: Option<reoling::Result<DownloadUnit>>, tx: &Events) -> Option<Ended> {
         match item {
-            Some(Ok(DownloadUnit::Done(summary))) => Some(match self.failure.take() {
-                Some(failure) => Ended::Failed(failure),
-                None if summary.complete => Ended::Complete,
-                None if summary.cancelled => Ended::Cancelled,
-                None => Ended::Failed("The device ended the download early".to_string()),
-            }),
+            Some(Ok(DownloadUnit::Done(summary))) => {
+                eprintln!("download session {}: received {summary:?}", self.session);
+                Some(match self.failure.take() {
+                    Some(failure) => Ended::Failed(failure),
+                    None if summary.complete => Ended::Complete,
+                    None if summary.cancelled => Ended::Cancelled,
+                    None => Ended::Failed("The device ended the download early".to_string()),
+                })
+            }
             Some(Ok(DownloadUnit::Progress(progress))) => {
                 self.bytes = progress.bytes;
                 if self.reported_at.elapsed() >= REPORT_EVERY {
@@ -293,6 +297,9 @@ impl DownloadJob {
     pub(crate) async fn finish(mut self, ended: Ended, client: &mut ReolinkClient, tx: &Events) {
         let _ = client.stop_download_within(REAP_WAIT).await;
         let writer = self.writer.take();
+        if let Some(writer) = &writer {
+            eprintln!("download session {}: writer {:?}", self.session, writer.stats());
+        }
         let outcome = match ended {
             Ended::Complete => match writer.map(Mp4Writer::finish) {
                 Some(Ok(_)) => match std::fs::metadata(&self.path) {
@@ -315,6 +322,11 @@ impl DownloadJob {
                 DownloadOutcome::Failed(message)
             }
         };
+        match &outcome {
+            DownloadOutcome::Failed(error) => eprintln!("download session {}: failed: {error}", self.session),
+            DownloadOutcome::Cancelled => eprintln!("download session {}: cancelled", self.session),
+            DownloadOutcome::Saved { bytes, .. } => eprintln!("download session {}: saved {bytes} bytes", self.session),
+        }
         let _ = tx.send(DeviceEvent::Download(DownloadEvent::Finished { session: self.session, outcome })).await;
     }
 

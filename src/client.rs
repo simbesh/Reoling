@@ -9,6 +9,7 @@ use crate::Error;
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::channel;
 use tokio::sync::Mutex;
@@ -180,11 +181,28 @@ pub struct ChannelInfo {
 /// commonly over a minute, with the connect dialog frozen on "Connecting...".
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A quiet live stream is allowed while the application has focus. Check
+/// the flag on each timeout so existing streams follow focus changes too.
+async fn recv_live_bc(
+    connection: &Mutex<BcConnection>,
+    encryption: &EncryptionProtocol,
+    tolerate_silence: &AtomicBool,
+) -> crate::Result<Bc> {
+    loop {
+        let received = connection.lock().await.recv_bc(encryption).await;
+        match received {
+            Err(Error::ReplyTimeout) if tolerate_silence.load(Ordering::Relaxed) => continue,
+            result => return result,
+        }
+    }
+}
+
 pub struct ReolinkClient {
     connection: Arc<Mutex<BcConnection>>,
     encryption: EncryptionProtocol,
     next_msg_num: u16,
     video_task: Option<tokio::task::JoinHandle<()>>,
+    tolerate_live_silence: Arc<AtomicBool>,
     /// The message number all audio blocks of the current talk share.
     talk_msg_num: u16,
     /// The stream `start_video` opened, so `stop_video` can name it.
@@ -718,6 +736,7 @@ impl ReolinkClient {
             encryption,
             next_msg_num: 1,
             video_task: None,
+            tolerate_live_silence: Arc::new(AtomicBool::new(false)),
             playing: None,
             talk_msg_num: 0,
             direct_keepalive_task: None,
@@ -738,6 +757,12 @@ impl ReolinkClient {
             download_task: None,
             download_cancel: None,
         }
+    }
+
+    /// Shares the application's focus state with the live reader. Only receive
+    /// timeouts are tolerated; closed connections and protocol errors still fail.
+    pub fn set_live_timeout_inhibited(&mut self, inhibited: Arc<AtomicBool>) {
+        self.tolerate_live_silence = inhibited;
     }
 
     /// The camera UID the channel list gave for `channel_id`, if any.
@@ -1633,14 +1658,14 @@ impl ReolinkClient {
         let audio = self.audio_tx.clone();
         let pending_images = Arc::clone(&self.pending_images);
         let channel_uids = Arc::clone(&self.channel_uids);
+        let tolerate_silence = Arc::clone(&self.tolerate_live_silence);
         self.video_task = Some(tokio::spawn(async move {
             let mut buffer: Vec<u8> = Vec::new();
             let mut guard = MediaGuard::default();
             let mut image_chunks = HashMap::new();
             loop {
                 let bc = {
-                    let mut conn = connection.lock().await;
-                    match conn.recv_bc(&encryption).await {
+                    match recv_live_bc(&connection, &encryption, &tolerate_silence).await {
                         Ok(bc) => bc,
                         Err(e) => {
                             let _ = tx.send(Err(e)).await;
@@ -2231,5 +2256,51 @@ mod control_tests {
         assert!(!edit.contains("<command>"));
         let save = String::from_utf8(preset_full_xml(0, 0, Some("setPos"), "Test5", true)).unwrap();
         assert!(save.contains("<id>0</id><command>setPos</command><name>Test5</name><imageName>preset_00</imageName>"));
+    }
+}
+
+#[cfg(test)]
+mod live_timeout_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn focused_silence_can_resume_and_background_silence_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let connection = Mutex::new(BcConnection::from_tcp(stream));
+        let mut peer = BcConnection::from_tcp(peer);
+        let focused = Arc::new(AtomicBool::new(true));
+        let reader_focus = Arc::clone(&focused);
+        tokio::time::pause();
+        let reader = tokio::spawn(async move {
+            let result = recv_live_bc(&connection, &EncryptionProtocol::Unencrypted, &reader_focus).await;
+            (connection, result)
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished(), "focus must preserve a silent live stream");
+        let message = Bc {
+            meta: BcMeta { msg_id: MSG_ID_VIDEO, channel_id: 0, stream_type: 0,
+                msg_num: 1, response_code: 200, class: 0x6414 },
+            body: BcBody::Modern(ModernMsg { extension_xml: None, payload: None }),
+        };
+        peer.send_bc(&message, &EncryptionProtocol::Unencrypted).await.unwrap();
+        let (connection, result) = reader.await.unwrap();
+        assert_eq!(result.unwrap().meta.msg_id, MSG_ID_VIDEO);
+        focused.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            recv_live_bc(&connection, &EncryptionProtocol::Unencrypted, &focused).await,
+            Err(Error::ReplyTimeout)
+        ));
+        focused.store(true, Ordering::Relaxed);
+        drop(peer);
+        assert!(matches!(
+            recv_live_bc(&connection, &EncryptionProtocol::Unencrypted, &focused).await,
+            Err(Error::ConnectionLost)
+        ));
     }
 }

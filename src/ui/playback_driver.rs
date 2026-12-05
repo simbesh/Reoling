@@ -117,6 +117,7 @@ pub struct PlayerState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackEvent {
+    Thumbnail { session: u64, revision: u64, at: CivilTime, jpeg: Option<Vec<u8>> },
     /// Answer to `playback_month`: the recorded days (1-based), or why not.
     Month { channel: u8, year: u16, month: u8, days: Result<Vec<u8>, String> },
     /// Answer to `playback_day` (and the search again after a stream

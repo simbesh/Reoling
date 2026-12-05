@@ -53,6 +53,8 @@ Main and the smaller tiles select Sub.
 
 Switching between Sub and Main preserves the current crop, even when the
 resolution changes. Switching to another camera still resets the view.
+When dragging a zoomed tile, release inside it to keep the pan. Release over
+another tile to swap the cameras while keeping the crop from before the drag.
 The same demo crop is shown below, first on Sub and then on Main.
 
 <p>
@@ -77,14 +79,33 @@ Availability depends on the camera and its detection settings.
 
 ![Live detection icons beside a camera and individual hub channels](docs/screenshots/local/live-detection-icons.png)
 
-### Readable playback events with a five-second lead-in
+### Precise clip scrubbing
 
-Raised icon badges connect to each event's time. Nearby badges spread out;
-crowded groups open a chooser. Clicking a badge or event band starts five
-seconds before the event, within the day and available footage. Clicking
-the recording band still seeks to the exact time.
+Click the playback video to play or pause it.
+A full-width seek bar sits over the bottom of the playback video. It covers
+the current recording clip, with elapsed time and duration on the right,
+such as `0:23 / 0:55`. Click or drag to seek; dragging previews the time
+and seeks on release. Arrow keys step by a second, or ten with Shift.
+The day timeline remains available for finding recordings across hours.
 
-![Playback timeline with raised detection badges](docs/screenshots/local/playback-event-badges.png)
+### Playback event carousel
+
+A horizontally scrolling row shows recorded frames from each event, with
+detection icons in the top right. Each card shows the recording's duration
+and start time. Clicking a card plays from that clip's start. The selected
+card has a blue border and follows playback.
+
+Drag the row to scroll; click a card to play it. Previews fill their image
+area, cropping the edges when needed. Only visible previews load, one at a
+time, newest first, using a separate recording connection. Previews prefer
+the low-resolution sub stream, falling back to Main when necessary. The
+connection and recording list are reused while browsing. A camera that
+refuses the preview shows "Preview unavailable"; the card still plays the
+clip. Loaded previews survive disconnects, and clicking a card reconnects
+to play the selected clip. Reconnecting preserves the timeline zoom,
+carousel position and cached previews. The bottom panel keeps its height
+while footage connects. The event band retains its five-second lead-in, and
+clicking the recording band seeks to the exact time.
 
 ### Start playback at the newest event
 

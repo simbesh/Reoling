@@ -267,7 +267,10 @@ impl Drop for PendingStream {
     }
 }
 
+type SettingsEvents = Rc<RefCell<Option<Box<dyn Fn(&str, DeviceEvent)>>>>;
+
 struct Tile {
+    settings_events: SettingsEvents,
     id: u64,
     on_status: StreamStatus,
     on_alarms: StreamAlarms,
@@ -490,6 +493,17 @@ impl Tile {
                         t.stream_failed(generation, &reason, Status::Failed(reason.clone()));
                         return;
                     }
+                    event @ (DeviceEvent::Encoding { .. }
+                        | DeviceEvent::ChannelEncodeProfiles { .. }
+                        | DeviceEvent::ChannelVersion { .. }
+                        | DeviceEvent::Settings(_)
+                        | DeviceEvent::SettingsDeferred(_)
+                        | DeviceEvent::ControlReply { msg_id: 57, .. }
+                        | DeviceEvent::ControlFailed(_)) if playing && t.selected.get() => {
+                        if let Some(handler) = t.settings_events.borrow().as_ref() {
+                            handler(&camera.key, event);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -507,6 +521,7 @@ impl Drop for Tile {
 
 type Catalog = Box<dyn Fn() -> (Vec<Device>, std::collections::HashMap<String, String>)>;
 pub struct MultiView {
+    settings_events: SettingsEvents,
     on_status: StreamStatus,
     on_alarms: StreamAlarms,
     pub root: GtkBox,
@@ -626,6 +641,7 @@ impl MultiView {
         menu.set_popover(Some(&popup));
         layout_controls.append(&menu);
         let this = Rc::new(Self {
+            settings_events: Rc::new(RefCell::new(None)),
             on_status,
             on_alarms,
             root,
@@ -719,6 +735,22 @@ impl MultiView {
     fn selected_tile(&self) -> Option<Rc<Tile>> {
         self.tiles.borrow().iter().find(|tile| tile.selected.get()).cloned()
     }
+    pub fn connect_settings_events(&self, handler: impl Fn(&str, DeviceEvent) + 'static) {
+        *self.settings_events.borrow_mut() = Some(Box::new(handler));
+    }
+
+    /// Settings use the same authenticated connection as the selected live picture.
+    pub fn settings_control(&self, channel: u8, send: impl FnOnce(&DeviceLink)) -> bool {
+        let Some(tile) = self.selected_tile() else { return false };
+        if !self.active.get() || tile.assigned.borrow().as_ref().is_none_or(|c| c.channel != channel) {
+            return false;
+        }
+        let link = tile.link.borrow();
+        let Some(link) = link.as_ref() else { return false };
+        send(link);
+        true
+    }
+
     pub fn selected_camera(&self) -> Option<Camera> {
         self.selected_tile().and_then(|tile| tile.assigned.borrow().clone())
     }
@@ -742,6 +774,15 @@ impl MultiView {
             self.changed();
         }
     }
+    pub fn restart_selected(self: &Rc<Self>) {
+        if let Some(tile) = self.selected_tile() {
+            tile.stop();
+            tile.stopped.set(false);
+            self.refresh();
+            self.changed();
+        }
+    }
+
     pub fn toggle_selected(self: &Rc<Self>) {
         if let Some(tile) = self.selected_tile() {
             if tile.attempted.get() {
@@ -1010,6 +1051,20 @@ impl MultiView {
         self.changed();
     }
 
+    fn drop_panned_tile(self: &Rc<Self>, source: &Tile, x: f64, y: f64) -> bool {
+        if source.assigned.borrow().is_none() { return false; }
+        let Some(point) = source.video.widget().compute_point(
+            &self.grid, &gtk4::graphene::Point::new(x as f32, y as f32),
+        ) else { return false };
+        let target = self.tiles.borrow().iter().find(|tile| {
+            tile.id != source.id && tile.root.is_mapped()
+                && tile.root.compute_bounds(&self.grid).is_some_and(|bounds| bounds.contains_point(&point))
+        }).map(|tile| tile.index.get());
+        let Some(target) = target else { return false };
+        self.swap_tiles(source.index.get(), target);
+        true
+    }
+
     fn drop_tile(self: &Rc<Self>, payload: &str, target: usize) -> bool {
         let Some(id) = payload.strip_prefix("reoling-tile:").and_then(|s| s.parse::<u64>().ok()) else { return false };
         let source = self.tiles.borrow().iter().position(|t| t.id == id);
@@ -1093,6 +1148,7 @@ impl MultiView {
             overlay.add_overlay(&status);
             root.append(&overlay);
             let tile = Rc::new(Tile {
+                settings_events: self.settings_events.clone(),
                 id: rand::random(),
                 on_status: Rc::clone(&self.on_status),
                 on_alarms: Rc::clone(&self.on_alarms),
@@ -1158,11 +1214,22 @@ impl MultiView {
                 }
             });
             target.add_controller(click);
+            let weak = Rc::downgrade(self);
+            let weak_tile = Rc::downgrade(&tile);
+            target.connect_pan_drop(move |x, y| {
+                match (weak.upgrade(), weak_tile.upgrade()) {
+                    (Some(view), Some(tile)) => view.drop_panned_tile(&tile, x, y),
+                    _ => false,
+                }
+            });
             let source = gtk4::DragSource::new();
             source.set_actions(gdk::DragAction::MOVE);
             let weak_tile = Rc::downgrade(&tile);
             source.connect_prepare(move |_, _, _| {
                 let tile = weak_tile.upgrade()?;
+                // Zoomed drags stay with the pan gesture until release. Starting
+                // native DnD here would cancel that gesture before the target is known.
+                if tile.video.widget().is_panning() { return None; }
                 tile.assigned.borrow().as_ref()?;
                 Some(gdk::ContentProvider::for_value(&format!("reoling-tile:{}", tile.id).to_value()))
             });
@@ -1248,6 +1315,15 @@ mod tests {
             tile.playing_generation.set(Some(tile.generation.get()));
             tile.link.replace(Some(DeviceLink::disconnected_for_test()));
         }
+        view.active.set(true);
+        // A live tile can be connected without a sidebar/control connection.
+        let selected = view.selected_camera().unwrap();
+        let sent = Cell::new(false);
+        assert!(view.settings_control(selected.channel, |_| sent.set(true)));
+        assert!(sent.get());
+        assert!(!view.settings_control(255, |_| panic!("wrong channel")));
+        view.active.set(false);
+        assert!(!view.settings_control(selected.channel, |_| panic!("inactive layout")));
         view.active.set(true);
         view.set_volume(0.65);
         let kept = original[7].clone();
@@ -1617,6 +1693,50 @@ mod tests {
         view.set_active(false);
         assert!(!view.active.get());
     }
+    #[test]
+    #[ignore = "requires GTK, GStreamer and temporary XDG_CONFIG_HOME"]
+    fn panned_releases_move_only_to_another_layout_tile() {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME").unwrap();
+        assert!(std::path::Path::new(&config_dir).starts_with(std::env::temp_dir()));
+        gtk4::init().unwrap();
+        gstreamer::init().unwrap();
+        let view = MultiView::new(Box::new(|| (Vec::new(), Default::default())),
+            UidTransport::Udp, Rc::new(|_, _, _| {}), Rc::new(|_, _, _| {}));
+        view.config.borrow_mut().selected = 0;
+        view.rebuild();
+        view.assign(0, Some(Camera { key: "test".into(), channel: 0 }));
+        view.assign(1, Some(Camera { key: "test".into(), channel: 1 }));
+        let window = gtk4::Window::builder().default_width(900).default_height(600)
+            .child(&view.root).build();
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..100 {
+            while context.pending() { context.iteration(false); }
+            if view.grid.width() > 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let source = view.tiles.borrow()[0].clone();
+        let other = view.tiles.borrow()[1].clone();
+        let release_at = |target: &Tile| {
+            let point = target.root.compute_point(source.video.widget(),
+                &gtk4::graphene::Point::new(target.root.width() as f32 / 2.0,
+                    target.root.height() as f32 / 2.0)).unwrap();
+            view.drop_panned_tile(&source, f64::from(point.x()), f64::from(point.y()))
+        };
+        assert!(!release_at(&source), "same-tile releases remain pans");
+        assert!(!view.drop_panned_tile(&source, -10000.0, -10000.0), "outside releases do not move tiles");
+        assert!(release_at(&other));
+        assert!(Rc::ptr_eq(&source, &view.tiles.borrow()[1]));
+        assert!(Rc::ptr_eq(&other, &view.tiles.borrow()[0]));
+        // Reallocate after reparenting so the next drop uses the new geometry.
+        view.grid.allocate(view.grid.width(), view.grid.height(), -1, None);
+        let empty = view.tiles.borrow()[2].clone();
+        assert!(release_at(&empty));
+        assert!(Rc::ptr_eq(&source, &view.tiles.borrow()[2]));
+        assert!(view.config.borrow().slots[0][1].is_none());
+        window.close();
+    }
+
     #[test]
     fn layouts_cover_every_cell_without_overlap() {
         for (layout, n, count) in [(0, 2, 4), (1, 3, 6), (2, 4, 8), (3, 3, 9), (4, 1, 1)] {

@@ -92,6 +92,11 @@ After a source update, rebuild with `cargo build --release --locked`.
 On this checkout, `./target/run-local` starts that binary with the saved
 camera configuration and keyring while keeping its generated desktop
 files separate from the installed AppImage.
+The local launcher captures stdout, stderr and GStreamer warnings in
+`${XDG_STATE_HOME:-$HOME/.local/state}/reoling/reoling.log`, retaining the
+previous session as `reoling.previous.log`. Reopen the app after changing
+the launcher to activate logging. Download diagnostics include received
+frame counts, writer statistics and the final result.
 
 The README screenshots use real GTK widgets with demo images and events.
 Their filenames match the features they illustrate; they are documentation

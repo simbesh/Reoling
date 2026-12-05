@@ -2,7 +2,10 @@
 //! transformed; snapshots and recordings still use the original frames.
 
 use gtk4::{gdk, graphene, prelude::*, subclass::prelude::*};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+type PanDrop = Rc<dyn Fn(f64, f64) -> bool>;
 
 const MAX_ZOOM: f64 = 16.0;
 const ZOOM_STEP: f64 = 1.2;
@@ -66,6 +69,7 @@ struct PictureRect {
 
 #[derive(Clone, Copy)]
 struct PanDrag {
+    origin: (f64, f64),
     zoom: Zoom,
     rect: PictureRect,
 }
@@ -105,6 +109,7 @@ mod imp {
         pub(super) zoom: Cell<Zoom>,
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         pub(super) drag: Cell<Option<PanDrag>>,
+        pub(super) pan_drop: RefCell<Option<PanDrop>>,
     }
 
     #[glib::object_subclass]
@@ -190,8 +195,7 @@ mod imp {
             let weak = obj.downgrade();
             drag.connect_drag_end(move |_, dx, dy| {
                 if let Some(obj) = weak.upgrade() {
-                    obj.update_pan(dx, dy);
-                    obj.end_pan();
+                    obj.finish_pan(dx, dy);
                 }
             });
             let weak = obj.downgrade();
@@ -294,7 +298,7 @@ impl ZoomPicture {
         let rect = self.picture_rect().filter(|r| r.position(x, y).is_some());
         if zoom.scale > 1.0 {
             if let Some(rect) = rect {
-                self.imp().drag.set(Some(PanDrag { zoom, rect }));
+                self.imp().drag.set(Some(PanDrag { origin: (x, y), zoom, rect }));
             }
         }
         self.update_cursor();
@@ -319,6 +323,32 @@ impl ZoomPicture {
         self.imp().zoom.set(zoom);
         self.queue_draw();
         dx != 0.0 || dy != 0.0
+    }
+
+    /// A multi-view release may move the camera instead of keeping the pan.
+    /// The handler sees the original crop and returns whether it accepted the move.
+    pub fn connect_pan_drop(&self, handler: impl Fn(f64, f64) -> bool + 'static) {
+        *self.imp().pan_drop.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    pub fn is_panning(&self) -> bool {
+        self.imp().drag.get().is_some()
+    }
+
+    fn finish_pan(&self, dx: f64, dy: f64) {
+        self.update_pan(dx, dy);
+        let Some(drag) = self.imp().drag.get() else { return };
+        let final_crop = self.imp().zoom.get();
+        let handler = self.imp().pan_drop.borrow().clone();
+        // Restore before the callback can reparent the tile or change its quality.
+        self.imp().zoom.set(drag.zoom);
+        self.end_pan();
+        let moved = dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0)
+            && handler.is_some_and(|handler| handler(drag.origin.0 + dx, drag.origin.1 + dy));
+        if !moved {
+            self.imp().zoom.set(final_crop);
+        }
+        self.queue_draw();
     }
 
     fn end_pan(&self) {
@@ -462,6 +492,36 @@ mod tests {
         picture.end_pan();
         assert!(!picture.update_pan(80.0, 40.0));
         assert_eq!(render(), panned, "release keeps the final crop");
+
+        let before_drag = picture.imp().zoom.get();
+        let accepted = Rc::new(Cell::new(false));
+        let calls = Rc::new(Cell::new(0));
+        let allow = Rc::clone(&accepted);
+        let called = Rc::clone(&calls);
+        let weak = picture.downgrade();
+        picture.connect_pan_drop(move |x, y| {
+            assert_eq!((x, y), (70.0, 80.0));
+            assert_eq!(weak.upgrade().unwrap().imp().zoom.get(), before_drag,
+                "the crop is restored before a move can reparent the picture");
+            called.set(called.get() + 1);
+            allow.get()
+        });
+        picture.begin_pan(100.0, 100.0);
+        picture.finish_pan(-30.0, -20.0);
+        assert_ne!(picture.imp().zoom.get(), before_drag, "same-tile release keeps the pan");
+        assert!(!picture.is_panning());
+        picture.imp().zoom.set(before_drag);
+        accepted.set(true);
+        picture.begin_pan(100.0, 100.0);
+        picture.update_pan(-30.0, -20.0);
+        picture.finish_pan(-30.0, -20.0);
+        assert_eq!(picture.imp().zoom.get(), before_drag, "moving preserves the original crop");
+        assert_eq!(calls.get(), 2);
+        picture.begin_pan(100.0, 100.0);
+        picture.end_pan();
+        picture.finish_pan(-30.0, -20.0);
+        assert_eq!(calls.get(), 2, "cancelled gestures cannot move a camera");
+        picture.imp().pan_drop.borrow_mut().take();
 
         let crop = picture.imp().zoom.get();
         let high_pixels: Vec<u8> = (0..200)

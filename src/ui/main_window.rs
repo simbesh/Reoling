@@ -18,7 +18,7 @@ use crate::ui::{dialogs, secrets};
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, DropDown, EventControllerKey,
-    GestureClick, HeaderBar, IconTheme, Image, Label, Orientation, Overlay, Paned, ScaleButton,
+    GestureClick, HeaderBar, IconTheme, Image, Label, Orientation, Overlay, Paned,
     Revealer, RevealerTransitionType, Stack, StackSwitcher, ToggleButton,
 };
 use reoling::{looks_multi_channel, CameraPage, DeviceKind, DevicePage, SettingsGates, SettingsTarget, StreamProfile};
@@ -485,10 +485,10 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
         });
         let (w_reload, w_save, w_page) = (weak.clone(), weak.clone(), weak.clone());
         let camera_settings = CameraSettings::new(camera_settings::Handlers {
-            on_reload: Box::new(move |_channel| {
+            on_reload: Box::new(move |channel| {
                 if let Some(m) = w_reload.upgrade() {
                     let needs_profiles = m.camera_settings.needs_profiles();
-                    m.control(move |link, channel| {
+                    m.settings_control(channel, move |link| {
                         link.query_encoding(channel);
                         link.query_channel_version(channel);
                         if needs_profiles {
@@ -497,9 +497,9 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
                     });
                 }
             }),
-            on_save: Box::new(move |_channel, body| {
+            on_save: Box::new(move |channel, body| {
                 if let Some(m) = w_save.upgrade() {
-                    m.control(move |link, channel| link.set_encoding(channel, body.clone()));
+                    m.settings_control(channel, move |link| link.set_encoding(channel, body));
                 }
             }),
             on_read_page: Box::new(move |channel, page| w_page.upgrade().is_some_and(|m| m.read_camera_page(channel, page))),
@@ -529,21 +529,8 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
         let scrollview = Button::from_icon_name("media-playlist-repeat-symbolic");
         scrollview.set_tooltip_text(Some("Scrollview"));
         scrollview.set_sensitive(false);
-        let volume = ScaleButton::new(
-            0.0,
-            1.0,
-            0.05,
-            &[
-                "audio-volume-muted-symbolic",
-                "audio-volume-high-symbolic",
-                "audio-volume-low-symbolic",
-                "audio-volume-medium-symbolic",
-            ],
-        );
-        volume.set_tooltip_text(Some("Volume"));
-        volume.set_value(settings.volume);
         let w = weak.clone();
-        volume.connect_value_changed(move |_, value| {
+        let volume = super::volume_control::new(settings.volume, move |value| {
             if let Some(m) = w.upgrade() {
                 m.audio.set_volume(value);
                 m.replay_video.set_volume(value);
@@ -580,12 +567,16 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
 
         // Recorded footage. Commands only go to a connected device's link.
         let w_link = weak.clone();
+        let w_reconnect = weak.clone();
         let w_names = weak.clone();
         let w_dir = weak.clone();
         let w_set_dir = weak.clone();
         let playback = PlaybackPage::new(
             Rc::clone(&replay_video),
             playback_page::Handlers {
+                reconnect: Box::new(move |key| {
+                    if let Some(m) = w_reconnect.upgrade() { m.connect(key, true); }
+                }),
                 with_link: Box::new(move |key, f| {
                     if let Some(m) = w_link.upgrade() {
                         if let Some(l) = m.links.borrow().get(key) {
@@ -634,6 +625,10 @@ pub fn build(app: &Application, uid_transport: UidTransport) -> Rc<MainWindow> {
         live_content.add_named(video.widget(), Some("single"));
         live_content.add_named(&multi_view.root, Some("grid"));
         overlay.set_child(Some(&live_content));
+        let w = weak.clone();
+        multi_view.connect_settings_events(move |key, event| {
+            if let Some(m) = w.upgrade() { m.on_event(key, event); }
+        });
         let w = weak.clone();
         multi_view.connect_changed(move || {
             if let Some(m) = w.upgrade() { m.sync_live_layout(); }
@@ -1207,20 +1202,28 @@ impl MainWindow {
         }
     }
 
+    fn settings_control(&self, channel: u8, send: impl FnOnce(&DeviceLink)) -> bool {
+        if self.multi_view.active.get() {
+            return self.multi_view.settings_control(channel, send);
+        }
+        let Some(camera) = self.watched_camera().filter(|c| c.channel == channel) else { return false };
+        let links = self.links.borrow();
+        let Some(link) = links.get(&camera.key) else { return false };
+        send(&link.link);
+        true
+    }
+
     /// One read-only tab of the camera window's channel, over the watched
     /// device's link; `false` when nothing is being watched.
     fn read_camera_page(&self, channel: u8, page: CameraPage) -> bool {
         let Some(key) = self.playing_key() else { return false };
         let Some(device) = self.device(&key) else { return false };
-        let links = self.links.borrow();
-        let Some(l) = links.get(&key) else { return false };
         let gates = SettingsGates::new(
             DeviceKind::from_model(&device.model),
             device.abilities.get(&channel).copied(),
             &device.username,
         );
-        l.link.query_settings(SettingsTarget::Camera { channel, page }, gates);
-        true
+        self.settings_control(channel, |link| link.query_settings(SettingsTarget::Camera { channel, page }, gates))
     }
 
     /// One tab of an NVR's or Hub's own settings, on that device's link
@@ -1851,10 +1854,15 @@ impl MainWindow {
                     // picture from a fresh stream once it has.
                     let weak = Rc::downgrade(self);
                     let key = key.to_string();
+                    let camera = self.watched_camera();
                     glib::timeout_add_local_once(Duration::from_secs(2), move || {
                         if let Some(m) = weak.upgrade() {
-                            if m.playing_key().as_deref() == Some(key.as_str()) {
-                                m.play(&key);
+                            if m.watched_camera() == camera {
+                                if m.multi_view.active.get() {
+                                    m.multi_view.restart_selected();
+                                } else {
+                                    m.play(&key);
+                                }
                             }
                         }
                     });

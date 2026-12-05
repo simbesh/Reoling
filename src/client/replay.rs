@@ -1097,6 +1097,41 @@ enum MediaUnit {
 /// a device sends can never be held in memory without bound.
 const MAX_PARTIAL_UNIT_BYTES: usize = 24 + RECORDED_UNIT_LIMITS.extra_header + RECORDED_UNIT_LIMITS.payload + 8;
 
+/// Identify a codec only from a complete set of Annex-B parameter-set
+/// headers. Some cameras label recorded HEVC as H264 in every BcMedia
+/// unit. Slice headers alone are ambiguous between the two codecs.
+fn parameter_set_codec(data: &[u8]) -> Option<VideoType> {
+    let mut h264 = 0u8;
+    let mut h265 = 0u8;
+    for (index, start) in data.windows(3).enumerate() {
+        // Also finds four-byte start codes at their final three bytes.
+        if start != [0, 0, 1] {
+            continue;
+        }
+        let nal = &data[index + 3..];
+        let Some(&first) = nal.first() else { continue };
+        match first {
+            0x67 => h264 |= 1,
+            0x68 => h264 |= 2,
+            _ => {}
+        }
+        // Single-layer HEVC parameter sets, temporal_id_plus1 = 1.
+        if nal.get(1) == Some(&1) {
+            match first {
+                0x40 => h265 |= 1,
+                0x42 => h265 |= 2,
+                0x44 => h265 |= 4,
+                _ => {}
+            }
+        }
+    }
+    match (h264 == 3, h265 == 7) {
+        (true, false) => Some(VideoType::H264),
+        (false, true) => Some(VideoType::H265),
+        _ => None,
+    }
+}
+
 /// Turns the payloads of recorded-media data messages into BcMedia units:
 /// the camera's self-check, the unit buffer and the resync after a damaged
 /// unit (the synchronous steps a playback and a download share). A unit
@@ -1106,6 +1141,7 @@ const MAX_PARTIAL_UNIT_BYTES: usize = 24 + RECORDED_UNIT_LIMITS.extra_header + R
 #[derive(Default)]
 struct MediaAssembler {
     buffer: Vec<u8>,
+    codec: Option<VideoType>,
     guard: MediaGuard,
     /// How often the buffer was cleared for passing `MAX_PARTIAL_UNIT_BYTES`.
     overflows: u32,
@@ -1156,11 +1192,25 @@ impl MediaAssembler {
             match parse_one_within(&self.buffer, &RECORDED_UNIT_LIMITS) {
                 Ok(Some((unit, used))) => {
                     let unit = match unit {
-                        BcMediaMessage::Info { width, height } => Some(MediaUnit::Info(
-                            parse_info_block(&self.buffer[..used])
-                                .unwrap_or(InfoBlock { width, height, start_utc: None, end_utc: None }),
-                        )),
-                        BcMediaMessage::Video(frame) => {
+                        BcMediaMessage::Info { width, height } => {
+                            self.codec = None;
+                            Some(MediaUnit::Info(
+                                parse_info_block(&self.buffer[..used])
+                                    .unwrap_or(InfoBlock { width, height, start_utc: None, end_utc: None }),
+                            ))
+                        }
+                        BcMediaMessage::Video(mut frame) => {
+                            if frame.is_keyframe {
+                                if let Some(codec) = parameter_set_codec(&frame.data) {
+                                    if codec != frame.video_type && self.codec != Some(codec) {
+                                        eprintln!("recording: correcting {:?} media tag to {codec:?} from parameter sets", frame.video_type);
+                                    }
+                                    self.codec = Some(codec);
+                                }
+                            }
+                            if let Some(codec) = self.codec {
+                                frame.video_type = codec;
+                            }
                             let time = if frame.is_keyframe {
                                 on_keyframe(&self.buffer[..used]);
                                 keyframe_unix_time(&self.buffer[..used])
@@ -4476,6 +4526,56 @@ mod tests {
         assert!(reader.feed(replay_data(seq, a.to_vec())).is_empty());
         let units = reader.feed(replay_data(seq, b.to_vec()));
         assert!(matches!(units.as_slice(), [(BcMediaMessage::Video(f), None)] if f.data == vec![5; 40]));
+    }
+
+    #[test]
+    fn codec_detection_requires_parameter_sets_not_ambiguous_slice_headers() {
+        for data in [
+            &[][..], &[0, 0, 1], &[0, 0, 1, 0x40],
+            &[0, 0, 1, 2, 1, 0x80], // HEVC slice / H264 data partition
+            &[0, 0, 1, 0x40, 1, 12], // VPS alone
+            &[0, 0, 3, 1, 0x40, 1, 0, 0, 3, 1, 0x42, 1, 0, 0, 3, 1, 0x44, 1],
+            &[0, 0, 1, 0x40, 0, 0, 0, 1, 0x42, 0, 0, 0, 1, 0x44, 0],
+        ] {
+            assert_eq!(parameter_set_codec(data), None);
+        }
+        assert_eq!(parameter_set_codec(&[0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]), Some(VideoType::H264));
+        // An ordinary H264 delta frame still uses its declared codec on
+        // a new connection, independent of any previous HEVC download.
+        let mut reader = DownloadReader::new(7, None);
+        let units = reader.feed(download_data(7, iframe_unit(1, &[0, 0, 1, 0x41], false)));
+        assert!(matches!(&units[0], DownloadUnit::Video(f) if f.video_type == VideoType::H264));
+    }
+
+    #[test]
+    fn mislabeled_hevc_is_corrected_for_replay_and_download_including_delta_frames() {
+        // Single-layer HEVC VPS/SPS/PPS headers, as seen in a recording
+        // whose BcMedia tags all incorrectly said H264. Mix start-code sizes.
+        let key = [0, 0, 0, 1, 0x40, 1, 12, 0, 0, 1, 0x42, 1, 1,
+                   0, 0, 0, 1, 0x44, 1, 0xc0, 0, 0, 1, 0x26, 1, 0x80];
+        let delta = [0, 0, 1, 2, 1, 0x80];
+        let wire = [iframe_unit(1, &key, true), iframe_unit(2, &delta, false)].concat();
+        let mut replay = ReplayReader::new(7, 20, None, None);
+        // The parameter sets cross a transport-message boundary.
+        assert!(replay.feed(replay_data(7, wire[..35].to_vec())).is_empty());
+        let frames = replay.feed(replay_data(7, wire[35..].to_vec()));
+        assert_eq!(frames.len(), 2);
+        for (unit, _) in frames {
+            assert!(matches!(unit, BcMediaMessage::Video(f) if f.video_type == VideoType::H265));
+        }
+        let mut download = DownloadReader::new(7, None);
+        let frames = download.feed(download_data(7, wire));
+        assert_eq!(frames.len(), 2);
+        for unit in frames {
+            assert!(matches!(unit, DownloadUnit::Video(f) if f.video_type == VideoType::H265));
+        }
+        // The next recording may genuinely be H264. Its info block resets
+        // the override; its parameter sets select H264 again.
+        let h264 = [0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce];
+        let frames = download.feed(download_data(7,
+            [info_block(), iframe_unit(3, &h264, true), iframe_unit(4, &[0, 0, 1, 0x41], false)].concat()));
+        assert!(matches!(&frames[1], DownloadUnit::Video(f) if f.video_type == VideoType::H264));
+        assert!(matches!(&frames[2], DownloadUnit::Video(f) if f.video_type == VideoType::H264));
     }
 
     /// A key frame header claiming `payload` payload bytes and `extra`
