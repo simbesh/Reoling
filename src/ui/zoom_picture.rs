@@ -113,13 +113,22 @@ fn scroll_anchor(at_event: Option<(f64, f64)>, last_motion: Option<(f64, f64)>) 
     at_event.or(last_motion)
 }
 
+/// A compositor can announce pointer focus without a usable position. Hyprland
+/// sends (-1, -1) when asked through a newly created wl_pointer; do not let
+/// that sentinel override GDK's tracked coordinates for the real pointer.
+fn surface_pointer_position(x: f64, y: f64, width: i32, height: i32) -> Option<(f64, f64)> {
+    (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0
+        && x < f64::from(width) && y < f64::from(height)).then_some((x, y))
+}
+
 /// The pointer's position on a Wayland surface, asked of the compositor. GDK
 /// answers a position query from the last pointer event, and none follows when
 /// the surface moves under a still pointer: fullscreen entered or left by
 /// double-click, a window maximized or moved without the pointer. A second
 /// `wl_pointer` on GDK's own connection is sent an `enter` at once, which on
-/// GNOME Shell 50.1 carries the pointer's current position (measured); what
-/// other compositors put there is not measured. The pointer is released as soon
+/// GNOME Shell 50.1 carries the pointer's current position (measured).
+/// Hyprland instead reports (-1, -1), which is discarded so GDK supplies the
+/// tracked position. The pointer is released as soon
 /// as the `enter` has arrived, on a queue of its own, so GDK never sees its
 /// events.
 mod wayland {
@@ -243,7 +252,9 @@ mod wayland {
                 }
             }
             wl_event_queue_destroy(queue);
-            (enter.surface == wl_surface).then_some((enter.x, enter.y))
+            (enter.surface == wl_surface)
+                .then(|| super::surface_pointer_position(enter.x, enter.y, surface.width(), surface.height()))
+                .flatten()
         }
     }
 }
@@ -1120,6 +1131,19 @@ mod tests {
         assert_eq!(scroll_anchor(None, Some((259.0, 184.0))), Some((259.0, 184.0)));
         assert_eq!(scroll_anchor(Some((520.0, 230.0)), None), Some((520.0, 230.0)));
         assert_eq!(scroll_anchor(None, None), None);
+    }
+
+    #[test]
+    fn an_unpositioned_wayland_pointer_does_not_override_the_tracked_position() {
+        let tracked = Some((350.0, 250.0));
+        for (x, y) in [(-1.0, -1.0), (-1.0, 50.0), (50.0, -1.0),
+            (800.0, 50.0), (50.0, 600.0), (f64::NAN, 50.0), (50.0, f64::INFINITY)] {
+            assert_eq!(scroll_anchor(surface_pointer_position(x, y, 800, 600), tracked), tracked);
+        }
+        // Valid fresh coordinates still win after a resize or fullscreen change.
+        assert_eq!(scroll_anchor(surface_pointer_position(500.0, 300.0, 800, 600), tracked),
+            Some((500.0, 300.0)));
+        assert_eq!(surface_pointer_position(0.0, 0.0, 800, 600), Some((0.0, 0.0)));
     }
 
     #[test]

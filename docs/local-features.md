@@ -129,3 +129,14 @@ frame counts, writer statistics and the final result.
 The README screenshots use real GTK widgets with demo images and events.
 Their filenames match the features they illustrate; they are documentation
 fixtures, not camera or protocol verification.
+
+## Input regression checks
+
+On Hyprland, a new `wl_pointer` can report an enter position of `(-1, -1)`
+for the correct surface. Reject invalid/out-of-bounds compositor positions
+and fall back to GTK's tracked pointer position. Accepting that sentinel
+broke wheel zoom in both live video and playback after the 1.0.7 merge.
+The regression test checks this fallback and preserves valid fresh positions
+for fullscreen/resize changes. A native wheel event was also checked on
+2026-12-07: before the fix zoom stayed at 1×; afterwards one wheel step reached
+1.2×. Rendering tests calling `scroll_at` directly do not verify native input.
